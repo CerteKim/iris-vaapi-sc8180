@@ -293,19 +293,114 @@ static inline int sc_next_sequence_bounded(const unsigned int *p,unsigned int by
  }
  if(at!=words || (seen&31)!=31 || crop_w>f->width || crop_h>f->height || coded_w<crop_w || coded_h<crop_h ||
     sc_format_init_depth(&actual,crop_w,crop_h,f->codec,f->bit_depth))return 0;
- /* Initial conformance crop is legal only within the already negotiated
-  * plane layout. A new stride/UV offset is a DRC and remains unsupported. */
- if(actual.stride!=f->stride || actual.scanlines!=f->scanlines || actual.uv_lines!=f->uv_lines || actual.capture_size!=f->capture_size)return 0;
- *f=actual;return 1;
+  /* Initial conformance crop is legal only within the already negotiated
+   * plane layout. A new stride/UV offset is a DRC and remains unsupported. */
+  if(actual.stride!=f->stride || actual.scanlines!=f->scanlines || actual.uv_lines!=f->uv_lines || actual.capture_size!=f->capture_size)return 0;
+  *f=actual;return 1;
+}
+/* Parse initial or mid-stream SEQUENCE_CHANGED (both SUFFICIENT and INSUFFICIENT).
+ * Validates codec/bit-depth stability and spatial limits (96..4096, <=36864 MBs).
+ */
+static inline int sc_parse_sequence_drc(const unsigned int *p, unsigned int bytes,
+					unsigned int sid, const struct sc_decode_format *cur,
+					struct sc_decode_format *out, unsigned int *drc_type,
+					unsigned int reorder)
+{
+	unsigned int at = 6, n, i, seen = 0, words = bytes / 4;
+	unsigned int coded_w = 0, coded_h = 0, crop_w = 0, crop_h = 0;
+	int vpx = sc_codec_is_vpx(cur->codec);
+	struct sc_decode_format actual;
+
+	if (bytes < 24 || bytes > 1024 || bytes % 4 || p[0] != bytes ||
+	    p[1] != 0x21001 || !sid || p[2] != sid || p[3] != 0x1000003 ||
+	    (p[4] != 0x1000001 && p[4] != 0x1000002) || !p[5] || p[5] > 16)
+		return 0;
+	for (i = 0; i < p[5]; i++) {
+		unsigned int id;
+
+		if (at >= words)
+			return 0;
+		id = p[at++];
+		switch (id) {
+		case 0x1001: n = 3; break;
+		case 0x1005: case 0x1003007: n = 2; break;
+		case 0x1003009: case 0x100300a: case 0x1204004: n = 1; break;
+		case 0x202001: n = 8; break;
+		case 0x700000e: n = 7; break;
+		case 0x100300b: n = 4; break;
+		case 0x120300e: n = 5; break;
+		default: return 0;
+		}
+		if (n > words - at)
+			return 0;
+		switch (id) {
+		case 0x1001:
+			/* Firmware leaves frame_sz->type (p[at]) uninitialized on
+			 * stack for VP9 SEQ_CHANGED; ignore it like mainline iris. */
+			if ((seen & 1) ||
+			    !p[at + 1] || p[at + 1] > SC_NEXT_MAX_WIDTH ||
+			    !p[at + 2] || p[at + 2] > SC_NEXT_MAX_HEIGHT)
+				return 0;
+			coded_w = p[at + 1];
+			coded_h = p[at + 2];
+			seen |= 1;
+			break;
+		case 0x1003007:
+			if ((seen & 2) || p[at] != 2 ||
+			    p[at + 1] != (cur->bit_depth == 10 ? SC_HFI_DEPTH_10 : 0))
+				return 0;
+			seen |= 2;
+			break;
+		case 0x1003009:
+			if ((seen & 4) || p[at] != 1)
+				return 0;
+			seen |= 4;
+			break;
+		case 0x700000e:
+			if ((seen & 8) || p[at] != 28 || p[at + 3] || p[at + 4])
+				return 0;
+			crop_w = p[at + 5];
+			crop_h = p[at + 6];
+			seen |= 8;
+			break;
+		case 0x100300b:
+		case 0x120300e:
+			if ((seen & 16) || !p[at] || p[at] > 24 || p[at + 1] > 24 ||
+			    (!p[at + 2] && !(vpx && id == 0x100300b)) || p[at + 2] > 24 ||
+			    p[at + 3] > reorder)
+				return 0;
+			seen |= 16;
+			break;
+		default:
+			break;
+		}
+		at += n;
+	}
+	if (!(seen & 8)) {
+		crop_w = coded_w;
+		crop_h = coded_h;
+	}
+	if (at != words || !(seen & 1) || !crop_w || !crop_h ||
+	    coded_w < crop_w || coded_h < crop_h ||
+	    sc_format_init_depth(&actual, crop_w, crop_h, cur->codec, cur->bit_depth))
+		return 0;
+	*out = actual;
+	if (drc_type)
+		*drc_type = p[4];
+	return 1;
 }
 static inline int sc_next_output_bounded(const unsigned int *p,unsigned int bytes,unsigned int sid,unsigned int address,unsigned int allocation,const struct sc_decode_format *f,unsigned int allow_b)
 {
- unsigned int flags;
+ unsigned int flags, min_h, min_w;
  if(bytes<100 || bytes>128 || bytes%4 || p[0]!=bytes || p[1]!=0x221008 || !sid || p[2]!=sid || p[3]!=1 || p[4] || p[5] ||
-    p[12]!=allocation || p[13]<f->stride*f->scanlines+f->stride*(f->height/2-1)+
-    f->width*sc_format_sample_bytes(f) || p[13]>allocation || p[14] ||
-    p[15]<f->width || p[15]>sc_next_align(f->width,64) || p[16]<f->height || p[16]>sc_next_align(f->height,64) || p[17] || p[18] ||
+    p[12]!=allocation || p[14] ||
+    p[15]<96 || p[15]>sc_next_align(f->width,64) || p[16]<96 || p[16]>sc_next_align(f->height,64) || p[17] || p[18] ||
     (p[22]!=1 && p[22]!=2 && p[22]!=8 && !(allow_b && p[22]==4)) || p[23]!=address || p[24])return -EPROTO;
+ min_w = p[15] < f->width ? p[15] : f->width;
+ min_h = p[16] < f->height ? p[16] : f->height;
+ if (p[13] < f->stride * f->scanlines + f->stride * (min_h / 2 - 1) +
+     min_w * sc_format_sample_bytes(f) || p[13] > allocation)
+  return -EPROTO;
  flags=p[22]==1 || p[22]==8?0x20u:0;
  if(p[8]==flags)return 0;
  return p[8]==(flags|8u)?-EBADMSG:-EPROTO;
@@ -315,7 +410,7 @@ static inline int sc_next_output_ubwc(const unsigned int *p,unsigned int bytes,u
  unsigned int flags;
  if(bytes<100 || bytes>128 || bytes%4 || p[0]!=bytes || p[1]!=0x221008 || !sid || p[2]!=sid || p[3]!=0 || p[4] || p[5] ||
     p[12]!=allocation || !p[13] || p[13]>allocation || p[14] ||
-    p[15]<f->width || p[15]>sc_next_align(f->width,64) || p[16]<f->height || p[16]>sc_next_align(f->height,64) || p[17] || p[18] ||
+    p[15]<96 || p[15]>sc_next_align(f->width,64) || p[16]<96 || p[16]>sc_next_align(f->height,64) || p[17] || p[18] ||
     (p[22]!=1 && p[22]!=2 && p[22]!=8 && !(allow_b && p[22]==4)) || p[23]!=address || p[24])return -EPROTO;
  flags=p[22]==1 || p[22]==8?0x20u:0;
  if(p[8]==flags)return 0;
@@ -362,11 +457,17 @@ static inline int sc_next_command(const unsigned int *p,unsigned int bytes,const
  }
  return 0;
 }
-/* Only the async path may publish private timestamp tokens and terminal EOS.
- * No reset, flush, power or arbitrary-command expansion is permitted. */
+/* Async path allows private tokens, terminal EOS, and DRC output flush/scratch release. */
 static inline int sc_async_command(const unsigned int *p,unsigned int bytes,const struct sc_decode_format *f,const unsigned int output[2],const unsigned int internal[5],const unsigned int count[2])
 {
  unsigned int copy[15];
+ if(bytes==16 && p[0]==16 && p[1]==0x211008 && p[2] &&
+    (p[3]==0x1000002 || p[3]==0x1000003))
+  return 1;
+ if(bytes==36 && p[0]==36 && p[1]==0x21100b && p[2] &&
+    p[3]>=6 && p[3]<=8 && !p[5] && p[6]==1 && p[7]==1 &&
+    sc_next_dma_range(p[8], p[4], sc_internal_limit(f, p[3])))
+  return 1;
  if(bytes==24 && p[0]==24 && p[1]==0x11001 && p[2] && p[3]==1 && p[4]==0x1203005)
   return sc_codec_uses_decode_order(f->codec) && p[5]==0x1000002;
  if(bytes==44 && p[0]==44 && p[1]==0x211005 && (p[3]==1 || (p[3]==0 && !output[1]))) {

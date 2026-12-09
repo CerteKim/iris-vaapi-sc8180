@@ -284,6 +284,18 @@ static int h264_build_access_unit(void *private,
 	int ret;
 
 	if (vpu_sc8180x_bringup()) {
+		if (vpu_sc8180x_reorder()) {
+			unsigned int coded_w =
+				((unsigned int)codec->picture.picture_width_in_mbs_minus1 + 1u) * 16u;
+			unsigned int coded_h =
+				((unsigned int)codec->picture.picture_height_in_mbs_minus1 + 1u) * 16u;
+			if ((((codec->width + 15u) & ~15u) != coded_w ||
+			     ((codec->height + 15u) & ~15u) != coded_h) &&
+			    vpu_sc8180x_geometry(coded_w, coded_h)) {
+				codec->width = coded_w;
+				codec->height = coded_h;
+			}
+		}
 		if (!h264_sc_picture_supported(&codec->picture, codec->profile,
 					       codec->width, codec->height) ||
 		    (!vpu_sc8180x_flexible() && codec->slice_count != 1) ||

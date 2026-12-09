@@ -14,13 +14,20 @@
 #include "sc8180x_bringup.h"
 #include "v4l2_decoder.h"
 
+#define IRIS_FD_POOL_MAX 8
+
 /* The original Stage115 kernel requires two independent one-shot opens.
- * The recycling build advertises queue release on one persistent open.
+ * The recycling build advertises queue release on persistent opens, and
+ * multi-session builds expose max_sessions=N for concurrent contexts.
  */
 static struct {
 	int fd;
 	bool leased;
-} slots[] = {{-1, false}, {-1, false}};
+	int export_mode;
+} slots[IRIS_FD_POOL_MAX] = {
+	{-1, false, 0}, {-1, false, 0}, {-1, false, 0}, {-1, false, 0},
+	{-1, false, 0}, {-1, false, 0}, {-1, false, 0}, {-1, false, 0},
+};
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t register_once = PTHREAD_ONCE_INIT;
@@ -33,7 +40,8 @@ static bool hevc_cpu_output2;
 static bool hevc_p010_output2;
 static bool all_cpu_output2;
 static bool ubwc_output;
-static int export_mode;
+static unsigned int max_sessions = 1;
+static size_t slot_count;
 static char *pool_device;
 static unsigned int output_mask, capture_mask;
 static const unsigned int output_formats[] = {
@@ -132,6 +140,15 @@ static bool kernel_supports_recycle(const char *device, bool *cpu_export)
 		      !getenv("VPU_DISABLE_UBWC") &&
 		      !getenv("VPU_TEST_BOOK_S_OUTPUT2_EXPORT") &&
 		      !getenv("VPU_TEST_BOOK_S_OUTPUT2");
+	max_sessions = 1;
+	if (supported) {
+		const char *ms = strstr(preflight, " max_sessions=");
+		if (ms) {
+			unsigned long val = strtoul(ms + sizeof(" max_sessions=") - 1, NULL, 10);
+			if (val >= 1)
+				max_sessions = val > IRIS_FD_POOL_MAX ? IRIS_FD_POOL_MAX : (unsigned int)val;
+		}
+	}
 	fclose(file);
 	return supported;
 }
@@ -155,18 +172,24 @@ static int prepare_locked(const char *device, bool recycle)
 	if (!path)
 		return -ENOMEM;
 
-	separate_export_slot = recycle && (cpu_output2 || ubwc_output || vpu_sc_output2_export());
-	size_t count = recycle && !separate_export_slot ? 1 : ARRAY_SIZE(slots);
-	for (size_t i = 0; i < count; i++) {
+	separate_export_slot = recycle && max_sessions <= 1 &&
+			       (cpu_output2 || ubwc_output || vpu_sc_output2_export());
+	size_t target = max_sessions > 1 ? max_sessions :
+			(recycle && !separate_export_slot ? 1u : 2u);
+	size_t opened = 0;
+	for (size_t i = 0; i < target; i++) {
 		slots[i].fd = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		slots[i].leased = false;
+		slots[i].export_mode = 0;
 		if (slots[i].fd < 0) {
-			if (i == 1 && (cpu_output2 || ubwc_output)) {
+			if (i == 1 && max_sessions <= 1 && (cpu_output2 || ubwc_output)) {
 				cpu_output2 = false;
 				ubwc_output = false;
 				separate_export_slot = false;
-				count = 1;
 				break;
 			}
+			if (i >= 1 && max_sessions > 1)
+				break;
 			ret = -errno;
 			goto fail;
 		}
@@ -179,7 +202,9 @@ static int prepare_locked(const char *device, bool recycle)
 			ret = -EXDEV;
 			goto fail;
 		}
+		opened++;
 	}
+	slot_count = opened;
 
 	for (size_t i = 0; i < ARRAY_SIZE(output_formats); i++)
 		if (v4l2_dec_supports_format_fd(slots[0].fd,
@@ -195,8 +220,8 @@ static int prepare_locked(const char *device, bool recycle)
 	}
 	pool_device = path;
 	pool_recycles = recycle;
-	fprintf(stderr, "[iris-fd] prepared %zu independent handles for %s\n",
-		count, device);
+	fprintf(stderr, "[iris-fd] prepared %zu independent handles for %s (max_sessions=%u)\n",
+		slot_count, device, max_sessions);
 	return 0;
 
 fail:
@@ -204,7 +229,10 @@ fail:
 		if (slots[i].fd >= 0)
 			close(slots[i].fd);
 		slots[i].fd = -1;
+		slots[i].leased = false;
+		slots[i].export_mode = 0;
 	}
+	slot_count = 0;
 	output_mask = capture_mask = 0;
 	free(path);
 	return ret;
@@ -240,7 +268,8 @@ bool iris_fd_pool_cpu_output2(unsigned int output, unsigned int capture,
 {
 	pthread_mutex_lock(&mutex);
 	bool available = false;
-	if (pool_device && !forked_child && cpu_output2 && slots[1].fd >= 0) {
+	bool has_slot = max_sessions > 1 ? slot_count >= 1 : slots[1].fd >= 0;
+	if (pool_device && !forked_child && cpu_output2 && has_slot) {
 		if (all_cpu_output2 && (width > 1920 || height > 1088)) {
 			available = (capture == V4L2_PIX_FMT_NV12 &&
 				     (output == V4L2_PIX_FMT_H264 ||
@@ -266,8 +295,9 @@ bool iris_fd_pool_ubwc_output(unsigned int output, unsigned int capture,
 			      unsigned int width, unsigned int height)
 {
 	pthread_mutex_lock(&mutex);
+	bool has_slot = max_sessions > 1 ? slot_count >= 1 : slots[1].fd >= 0;
 	bool available = pool_device && !forked_child && ubwc_output &&
-			 slots[1].fd >= 0 && capture == V4L2_PIX_FMT_NV12 &&
+			 has_slot && capture == V4L2_PIX_FMT_NV12 &&
 			 width >= 64 && height >= 64 &&
 			 (output == V4L2_PIX_FMT_H264 ||
 			  output == V4L2_PIX_FMT_HEVC ||
@@ -279,8 +309,15 @@ bool iris_fd_pool_ubwc_output(unsigned int output, unsigned int capture,
 
 int iris_fd_pool_export_mode(int fd)
 {
+	int mode = 0;
+
 	pthread_mutex_lock(&mutex);
-	int mode = (separate_export_slot && slots[1].fd == fd) ? export_mode : 0;
+	for (size_t i = 0; i < ARRAY_SIZE(slots); i++) {
+		if (slots[i].fd == fd) {
+			mode = slots[i].export_mode;
+			break;
+		}
+	}
 	pthread_mutex_unlock(&mutex);
 	return mode;
 }
@@ -288,8 +325,12 @@ int iris_fd_pool_export_mode(int fd)
 void iris_fd_pool_set_export_mode(int fd, int mode)
 {
 	pthread_mutex_lock(&mutex);
-	if (separate_export_slot && slots[1].fd == fd)
-		export_mode = mode;
+	for (size_t i = 0; i < ARRAY_SIZE(slots); i++) {
+		if (slots[i].fd == fd) {
+			slots[i].export_mode = mode;
+			break;
+		}
+	}
 	pthread_mutex_unlock(&mutex);
 }
 
@@ -315,10 +356,12 @@ int iris_fd_pool_take(const char *device, bool exported_output)
 		fd = -ENODEV;
 		goto out;
 	}
-	for (size_t i = 0; i < ARRAY_SIZE(slots); i++) {
-		if (slots[i].fd >= 0 && slots[i].leased) {
-			fd = -EBUSY;
-			goto out;
+	if (max_sessions <= 1) {
+		for (size_t i = 0; i < ARRAY_SIZE(slots); i++) {
+			if (slots[i].fd >= 0 && slots[i].leased) {
+				fd = -EBUSY;
+				goto out;
+			}
 		}
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(slots); i++) {
@@ -330,6 +373,14 @@ int iris_fd_pool_take(const char *device, bool exported_output)
 		fd = slots[i].fd;
 		fprintf(stderr, "[iris-fd] acquired slot %zu\n", i);
 		break;
+	}
+	if (fd == -ENOSPC && max_sessions > 1) {
+		for (size_t i = 0; i < ARRAY_SIZE(slots); i++) {
+			if (slots[i].fd >= 0 && slots[i].leased) {
+				fd = -EBUSY;
+				break;
+			}
+		}
 	}
 out:
 	pthread_mutex_unlock(&mutex);
@@ -344,10 +395,13 @@ void iris_fd_pool_release(int fd, bool reusable)
 			continue;
 		if (pool_recycles && reusable) {
 			slots[i].leased = false;
+			if (max_sessions > 1)
+				slots[i].export_mode = 0;
 			fprintf(stderr, "[iris-fd] recycled slot %zu\n", i);
 		} else {
 			close(fd);
 			slots[i].fd = -1;
+			slots[i].export_mode = 0;
 			fprintf(stderr, "[iris-fd] closed slot %zu\n", i);
 		}
 		break;

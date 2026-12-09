@@ -17,6 +17,7 @@
 #include "iris_venc.h"
 #include "iris_power.h"
 #include "iris_sc8180x_boot.h"
+#include "iris_sc8180x_async.h"
 
 /*
  * On SM8150 Venus (VIDEO.IR.1.2) the firmware validates OUTPUT/OUTPUT2
@@ -430,12 +431,30 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 
 	inst = vb2_get_drv_priv(q);
 	if (inst->core->sc8180x_host_buffers) {
+		bool cap_only_drc = inst->core->sc8180x_reorder &&
+				    V4L2_TYPE_IS_CAPTURE(q->type) &&
+				    vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx));
+
+		if (cap_only_drc) {
+			/* CAPTURE-only STREAMOFF during DRC reconfiguration must
+			 * keep the OUTPUT session and sc_async_work alive. */
+			iris_sc_async_drc_capture_stopped(inst);
+			mutex_lock(&inst->lock);
+			inst->dqbuf_crop_valid = false;
+			iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+			mutex_unlock(&inst->lock);
+			return;
+		}
 		/* EOS work can run after m2m's image job has finished, so job_abort
 		 * alone does not cover streamoff. Quiesce both workers first.
 		 */
 		if (inst->core->sc8180x_async_drain)
 			iris_sc_v4l2_cancel_frame(inst);
 		mutex_lock(&inst->lock);
+		if (V4L2_TYPE_IS_OUTPUT(q->type) && inst->sc_drc_src_buf) {
+			v4l2_m2m_buf_done(inst->sc_drc_src_buf, VB2_BUF_STATE_ERROR);
+			inst->sc_drc_src_buf = NULL;
+		}
 		iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 		mutex_unlock(&inst->lock);
 		return;
@@ -484,6 +503,10 @@ int iris_vb2_buf_prepare(struct vb2_buffer *vb)
 		struct v4l2_format *f = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
 					inst->fmt_src : inst->fmt_dst;
 
+		if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
+		    vb2_is_streaming(vb->vb2_queue) &&
+		    iris_sc_async_drc_pending(inst))
+			return 0;
 		if (vb2_plane_size(vb, 0) < f->fmt.pix_mp.plane_fmt[0].sizeimage)
 			return -EINVAL;
 		return 0;
@@ -527,6 +550,9 @@ void iris_vb2_buf_finish(struct vb2_buffer *vb)
 	if (!crop->width || !crop->height)
 		return;
 
+	/* Do not let a late old-resolution buf_finish clobber new DRC geometry. */
+	if (iris_sc_async_drc_waiting(inst))
+		return;
 	/* Publish the visible rectangle of the buffer userspace just dequeued;
 	 * G_SELECTION returns it until the next buffer is dequeued. */
 	inst->dqbuf_crop = *crop;

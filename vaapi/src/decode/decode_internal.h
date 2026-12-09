@@ -17,7 +17,7 @@
 /* Chrome runs one VaapiVideoDecoder per video; every decoder owns a frame
  * pool of up to ~32 surfaces and pools coexist across tabs/resolution
  * changes, so the registry must hold several pools at once. */
-#define VPU_MAX_SURFACES	128
+#define VPU_MAX_SURFACES	256
 #define VPU_MAX_PENDING_COPIES	32
 
 /* Map decode sequence numbers back to target surfaces so frame matching does

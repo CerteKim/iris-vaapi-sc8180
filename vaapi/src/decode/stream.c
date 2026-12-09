@@ -220,9 +220,18 @@ drain_available(struct vpu_decode_ctx *ctx)
 		}
 		if (!ret)
 			break;
+		if (ret == 2) {
+			ret = reap_vk_copies(ctx, 1);
+			if (ret < 0)
+				return ret;
+		}
 		ret = vpu_platform_session_handle_events(ctx->session, &changed);
 		if (ret)
 			return ret;
+		if (changed) {
+			ctx->vk_capture_generation = 0;
+			memset(ctx->vk_capture_keys, 0, sizeof(ctx->vk_capture_keys));
+		}
 		while (vpu_platform_session_dequeue_input(ctx->session) == 0)
 			;
 		ret = vpu_platform_session_dequeue_frame(ctx->session, &frame);
@@ -293,9 +302,18 @@ wait_surface_ready(struct vpu_decode_ctx *ctx, VASurfaceID id, int deadline)
 			return ret;
 		if (!ret)
 			continue;
+		if (ret == 2) {
+			ret = reap_vk_copies(ctx, 1);
+			if (ret < 0)
+				return ret;
+		}
 		ret = vpu_platform_session_handle_events(ctx->session, &changed);
 		if (ret)
 			return ret;
+		if (changed) {
+			ctx->vk_capture_generation = 0;
+			memset(ctx->vk_capture_keys, 0, sizeof(ctx->vk_capture_keys));
+		}
 		while (vpu_platform_session_dequeue_input(ctx->session) == 0)
 			;
 		ret = vpu_platform_session_dequeue_frame(ctx->session, &frame);
@@ -344,9 +362,18 @@ vpu_decode_flush_impl(struct vpu_decode_ctx *ctx)
 		}
 		if (!ret)
 			continue;
+		if (ret == 2) {
+			ret = reap_vk_copies(ctx, 1);
+			if (ret < 0)
+				return ret;
+		}
 		ret = vpu_platform_session_handle_events(ctx->session, &changed);
 		if (ret)
 			return ret;
+		if (changed) {
+			ctx->vk_capture_generation = 0;
+			memset(ctx->vk_capture_keys, 0, sizeof(ctx->vk_capture_keys));
+		}
 		while (vpu_platform_session_dequeue_input(ctx->session) == 0)
 			;
 		ret = vpu_platform_session_dequeue_frame(ctx->session, &frame);

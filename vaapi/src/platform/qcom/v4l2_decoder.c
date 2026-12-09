@@ -361,6 +361,29 @@ static int v4l2_dec_mmap(struct v4l2_dec *d, enum v4l2_buf_type type)
 	return 0;
 }
 
+static void reset_exported_output2_cache(struct v4l2_dec *d)
+{
+	unsigned int i;
+
+	if (!d->output2_export)
+		return;
+	for (i = 0; i < SC_EXPORT_MAX_SLOTS; i++) {
+		if (d->output2_maps[i]) {
+			size_t map_sz = d->output2_map_sizes[i] ?
+				d->output2_map_sizes[i] : d->output2_bytes;
+			munmap(d->output2_maps[i], map_sz);
+			d->output2_maps[i] = NULL;
+		}
+		d->output2_map_sizes[i] = 0;
+		if (d->output2_fds[i] >= 0) {
+			close(d->output2_fds[i]);
+			d->output2_fds[i] = -1;
+		}
+	}
+	memset(d->output2_lease, 0, sizeof(d->output2_lease));
+	d->pending_capture = 0;
+}
+
 /* Set up (or re-set-up) the CAPTURE queue using the driver's current format,
  * which is the default before the first DRC event and the real resolution
  * afterwards. */
@@ -374,6 +397,7 @@ static int v4l2_dec_setup_capture(struct v4l2_dec *d)
 
 	/* Drop any previous CAPTURE buffers. */
 	if (d->cap_meta) {
+		reset_exported_output2_cache(d);
 		if (d->streaming_cap) {
 			enum v4l2_buf_type type =
 				V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -415,6 +439,9 @@ static int v4l2_dec_setup_capture(struct v4l2_dec *d)
 	}
 	d->cap_fmt = fmt;
 	d->cap_pixfmt = fmt.fmt.pix_mp.pixelformat;
+	if (d->output2_export && !d->ubwc_output &&
+	    fmt.fmt.pix_mp.plane_fmt[0].sizeimage)
+		d->output2_bytes = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
 	/* Keep the negotiated capture geometry, not merely the requested one.
 	 * This matters after a V4L2 source-change event and for codecs whose
 	 * coded dimensions are aligned differently at different resolutions. */
@@ -800,6 +827,8 @@ int v4l2_dec_poll(struct v4l2_dec *d, int timeout_ms)
 	pfd.revents = 0;
 	ret = poll(&pfd, 1, timeout_ms);
 	d->poll_revents = ret > 0 ? pfd.revents : 0;
+	if (ret > 0 && (pfd.revents & POLLPRI))
+		return 2;
 	return ret;
 }
 
@@ -819,6 +848,8 @@ int v4l2_dec_poll_cap(struct v4l2_dec *d, int timeout_ms)
 	pfd.revents = 0;
 	ret = poll(&pfd, 1, timeout_ms);
 	d->poll_revents = ret > 0 ? pfd.revents : 0;
+	if (ret > 0 && (pfd.revents & POLLPRI))
+		return 2;
 	return ret;
 }
 
@@ -895,15 +926,27 @@ int v4l2_dec_handle_events(struct v4l2_dec *d, int *changed)
 
 			/* The first DRC report usually matches the CAPTURE format
 			 * we already requested; only renegotiate on a real
-			 * resolution change. */
+			 * resolution change. On crop-only / VP9 inter-frame
+			 * resize, refresh the visible rectangle via G_SELECTION. */
 			memset(&fmt, 0, sizeof(fmt));
 			fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 			if (xioctl(d->fd, VIDIOC_G_FMT, &fmt) == 0 &&
 			    fmt.fmt.pix_mp.width ==
 					 d->cap_fmt.fmt.pix_mp.width &&
 			    fmt.fmt.pix_mp.height ==
-				    d->cap_fmt.fmt.pix_mp.height)
+				    d->cap_fmt.fmt.pix_mp.height) {
+				struct v4l2_selection sel;
+
+				memset(&sel, 0, sizeof(sel));
+				sel.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+				sel.target = V4L2_SEL_TGT_COMPOSE;
+				if (xioctl(d->fd, VIDIOC_G_SELECTION, &sel) == 0 &&
+				    sel.r.width && sel.r.height) {
+					d->width = sel.r.width;
+					d->height = sel.r.height;
+				}
 				continue;
+			}
 
 			ret = release_pending_capture(d);
 			if (ret)

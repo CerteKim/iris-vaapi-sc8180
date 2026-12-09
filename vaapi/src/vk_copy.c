@@ -20,7 +20,7 @@
 #endif
 
 #define VPU_VK_MAX_BUFFERS 192
-#define VPU_VK_MAX_IMAGES 256
+#define VPU_VK_MAX_IMAGES 512
 #define VPU_VK_MAX_JOBS 32
 
 struct vpu_vk_buffer {

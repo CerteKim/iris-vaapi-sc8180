@@ -180,7 +180,7 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	src_vq->buf_struct_size = sizeof(struct iris_buffer);
 	src_vq->min_reqbufs_allocation = MIN_BUFFERS;
 	src_vq->dev = inst->core->dev;
-	src_vq->lock = inst->core->sc8180x_host_buffers ? inst->core->vdev_dec->lock : &inst->ctx_q_lock;
+	src_vq->lock = &inst->ctx_q_lock;
 	ret = vb2_queue_init(src_vq);
 	if (ret)
 		return ret;
@@ -200,7 +200,7 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
 	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;
 	dst_vq->dev = inst->core->dev;
-	dst_vq->lock = inst->core->sc8180x_host_buffers ? inst->core->vdev_dec->lock : &inst->ctx_q_lock;
+	dst_vq->lock = &inst->ctx_q_lock;
 
 	return vb2_queue_init(dst_vq);
 }
@@ -304,6 +304,7 @@ core_ready:
 
 	mutex_init(&inst->lock);
 	mutex_init(&inst->ctx_q_lock);
+	init_rwsem(&inst->sc_handoff_rwsem);
 
 	INIT_LIST_HEAD(&inst->buffers[BUF_BIN].list);
 	INIT_LIST_HEAD(&inst->buffers[BUF_ARP].list);
@@ -490,6 +491,7 @@ static int iris_s_fmt_vid_mplane(struct file *filp, void *fh, struct v4l2_format
 	struct iris_inst *inst = iris_get_inst(filp, NULL);
 	int ret = 0;
 
+	mutex_lock(&inst->ctx_q_lock);
 	mutex_lock(&inst->lock);
 
 	if (inst->domain == DECODER)
@@ -498,6 +500,7 @@ static int iris_s_fmt_vid_mplane(struct file *filp, void *fh, struct v4l2_format
 		ret = iris_venc_s_fmt(inst, f);
 
 	mutex_unlock(&inst->lock);
+	mutex_unlock(&inst->ctx_q_lock);
 
 	return ret;
 }
@@ -551,11 +554,6 @@ static int iris_enum_framesizes(struct file *filp, void *fh,
 	if (inst->core->sc8180x_host_buffers) {
 		fsize->stepwise.step_width = 2;
 		fsize->stepwise.step_height = 2;
-		if (fsize->pixel_format == V4L2_PIX_FMT_VP8 ||
-		    fsize->pixel_format == V4L2_PIX_FMT_VP9) {
-			fsize->stepwise.max_width = SC_VPX_MAX_WIDTH;
-			fsize->stepwise.max_height = SC_VPX_MAX_HEIGHT;
-		}
 	}
 	return ret;
 }
@@ -931,6 +929,11 @@ static int iris_sc_reqbufs(struct file *file, void *fh,
 	inst->sc_frames_returned = 0;
 	inst->sc_async_eos_deadline = 0;
 	inst->sc_source_seen = false;
+	inst->sc_output2_handoff = false;
+	inst->sc_output2_export = false;
+	inst->sc_ubwc_output = false;
+	inst->sc_drc_src_buf = NULL;
+	inst->dqbuf_crop_valid = false;
 	inst->sequence_out = 0;
 	inst->sequence_cap = 0;
 	v4l2_m2m_clear_state(inst->m2m_ctx);
@@ -939,6 +942,21 @@ static int iris_sc_reqbufs(struct file *file, void *fh,
 	spin_unlock_irqrestore(&inst->sc_frame_lock, flags);
 	mutex_unlock(&inst->lock);
 	return 0;
+}
+
+static int iris_sc_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
+{
+	struct iris_inst *inst = iris_get_inst(file, fh);
+	int ret = v4l2_m2m_ioctl_dqbuf(file, fh, buf);
+
+	if (!ret && inst->core->sc8180x_reorder && V4L2_TYPE_IS_CAPTURE(buf->type)) {
+		struct sc_async_progress p = {};
+
+		iris_sc_async_progress(inst, &p);
+		if (p.drc_pending)
+			iris_sc_async_wake(inst);
+	}
+	return ret;
 }
 
 /* Stage60 adds host QBUF/STREAMON/OFF. Stage81 gates bounded drain/EOS
@@ -964,7 +982,7 @@ static const struct v4l2_ioctl_ops iris_host_streaming_ioctl_ops = {
 	.vidioc_reqbufs = iris_sc_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = iris_sc_v4l2_queued_qbuf,
-	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_dqbuf = iris_sc_dqbuf,
 	.vidioc_streamon = iris_sc_async_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 };

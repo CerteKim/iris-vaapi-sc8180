@@ -165,7 +165,7 @@ static ssize_t preflight_show(struct device *dev, struct device_attribute *attr,
 	struct sc8180x_preflight *sc = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf,
-			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=0x60 reqbufs_recycle=%u cpu_output2=%u hevc_cpu_output2=%u hevc_p010_output2=%u all_cpu_output2=%u ubwc_output=%u codecs=h264,hevc%s bit_depth=8 max_width=%u max_height=%u\n",
+			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=0x60 reqbufs_recycle=%u cpu_output2=%u hevc_cpu_output2=%u hevc_p010_output2=%u all_cpu_output2=%u ubwc_output=%u max_sessions=%u drc=1 codecs=h264,hevc%s bit_depth=8 max_width=%u max_height=%u\n",
 			  sc_bringup == 115 ? "decode" : "querycap-only",
 			  iris_sc_boot_ready(iris_sc_boot_core(sc->boot)),
 			  sc_bringup == 115,
@@ -174,6 +174,7 @@ static ssize_t preflight_show(struct device *dev, struct device_attribute *attr,
 			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
 			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
 			  sc_bringup == 115 && iris_sc_ubwc_output_supported(),
+			  sc_bringup == 115 ? 8u : 1u,
 			  sc_test_vpx == 8 ? ",vp8" : sc_test_vpx == 9 ? ",vp9" :
 			  sc_test_vpx == 10 ? ",vp8,vp9" : "",
 			  SC_NEXT_MAX_WIDTH, SC_NEXT_MAX_HEIGHT);
@@ -359,11 +360,10 @@ int iris_sc8180x_probe(struct platform_device *pdev)
 	sc->video->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE;
 	if (sc_bringup == 115) {
 		strscpy(sc->video->name, "qcom-iris-decoder", sizeof(sc->video->name));
-		/* REQBUFS drops inst->lock while awaiting IRQ; serialize format
-		 * changes with allocation without sharing the IRQ's core/inst lock.
+		/* Use per-instance ctx_q_lock via m2m_ctx->q_lock so concurrent
+		 * decode sessions never serialize on a single device ioctl mutex.
 		 */
-		mutex_init(&sc->ioctl_lock);
-		sc->video->lock = &sc->ioctl_lock;
+		sc->video->lock = NULL;
 		core->vdev_dec = sc->video;
 		video_set_drvdata(sc->video, core);
 		sc->video->fops = core->iris_v4l2_file_ops;

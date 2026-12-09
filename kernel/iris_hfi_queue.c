@@ -8,6 +8,7 @@
 #include <linux/pm_runtime.h>
 
 #include "iris_core.h"
+#include "iris_instance.h"
 #include "iris_hfi_queue.h"
 #include "iris_sc8180x_pool.h"
 #include "iris_sc8180x_frame.h"
@@ -163,6 +164,19 @@ static int iris_hfi_queue_read(struct iris_iface_q_info *qinfo, void *packet)
 	return ret;
 }
 
+static struct iris_inst *iris_find_instance_locked(struct iris_core *core, u32 sid)
+{
+	struct iris_inst *inst;
+
+	if (!sid)
+		return NULL;
+	list_for_each_entry(inst, &core->instances, list) {
+		if (inst->session_id == sid)
+			return inst;
+	}
+	return NULL;
+}
+
 static bool iris_sc_allow_cmd(struct iris_core *core, u32 *words, u32 pkt_size)
 {
 	u32 ptype;
@@ -177,8 +191,15 @@ static bool iris_sc_allow_cmd(struct iris_core *core, u32 *words, u32 pkt_size)
 	    (!(words[6] & 4u) || (words[9] >= 13 && words[9] <= 19)) &&
 	    !words[10] && !words[11] && !words[12] && !words[13])
 		return true;
-	if (core->sc8180x_reorder)
-		return sc_async_command(words,pkt_size,&core->sc_format,core->sc_req_output,core->sc_req_internal,core->sc_req_count);
+	if (core->sc8180x_reorder) {
+		struct iris_inst *inst = pkt_size >= 12 ? iris_find_instance_locked(core, words[2]) : NULL;
+
+		if (!inst)
+			return false;
+		return sc_async_command(words, pkt_size, &inst->sc_hfi_format,
+					inst->sc_req_output, inst->sc_req_internal,
+					inst->sc_req_count);
+	}
 	if (core->sc8180x_flexible)
 		return sc_next_command(words,pkt_size,&core->sc_format,core->sc_req_output,core->sc_req_internal,core->sc_req_count);
 	if (!core->sc8180x_v4l2_sessions)

@@ -18,6 +18,7 @@
 #include "iris_sc8180x_async.h"
 #include "iris_sc8180x_frame.h"
 #include "h264-720p-color.h"
+#include <media/v4l2-event.h>
 #include <linux/vmalloc.h>
 #include <linux/highmem.h>
 #include <linux/interrupt.h>
@@ -203,6 +204,78 @@ struct sc_pool_buffer {
 	bool user_returned;
 };
 
+#define SC_MAX_SESSIONS 8u
+#define SC_TOTAL_IOVA_BUDGET (2400ULL * 1024ULL * 1024ULL)
+
+enum sc_drc_phase {
+	SC_DRC_NONE = 0,
+	SC_DRC_DRAIN_OLD,
+	SC_DRC_WAIT_CAPTURE,
+};
+
+struct sc8180x_session {
+	struct sc8180x_boot *boot;
+	struct iris_inst *inst;
+	u32 sid;
+	bool failed;
+	bool fault_counted;
+	int result;
+	struct mutex lock;
+	spinlock_t pipe_lock;
+	struct completion cmd_done;
+	u32 cmd_expected;
+	u32 cmd_reply_type;
+	u32 cmd_reply_id;
+	u32 cmd_reply_error;
+	struct sc_decode_format format;
+	bool single_stream_ubwc;
+	bool drc_pending;
+	bool drc_wait_capture;
+	enum sc_drc_phase drc_phase;
+	u32 drc_type;
+	struct sc_decode_format drc_new_format;
+	u32 req_output;
+	u32 req_output2;
+	u32 req_persist;
+	u32 req_scratch;
+	u32 req_scratch1;
+	u32 req_min_output, req_min_output2;
+	u32 req_internal[5];
+	u64 iova_bytes;
+	struct sc_pipe pipe;
+	struct sc_decode_times times;
+	u32 pipe_input_token, output_generation_highwater;
+	u32 imported_frames, handed_off, handed_back, output2_peak_pending;
+	u32 last_config_property, last_config_port;
+	bool dma_owned, dma_release_ready;
+	void *frame_input, *frame_visible;
+	dma_addr_t frame_input_iova;
+	struct {
+		void *cpu;
+		dma_addr_t iova;
+		u32 size;
+		u32 type;
+	} internal[5];
+	struct {
+		void *cpu;
+		dma_addr_t iova;
+		u32 size;
+		u32 type;
+	} output[2];
+	struct sc_pool_buffer pool[2 * SC_POOL_MAX];
+	u32 pool_count[2], pool_seen[2], pool_user_mask;
+	u32 pool_output_tag[SC_POOL_MAX];
+	bool frame_armed, frame_input_seen, frame_sequence_seen, frame_output_seen;
+	bool frame_continued, frame_ack_seen;
+	struct completion frame_sequence_done, frame_input_done, frame_output_done;
+	u32 frame_coded_bytes, frame_session_inputs, frame_inputs, frame_completed;
+	u32 frame_picture, frame_output_slot;
+	bool eos_armed, eos_ebd_seen, eos_fbd_seen;
+	u32 eos_output_slot;
+	struct completion eos_input_done, eos_output_done;
+	u32 eos_requests, eos_completed;
+};
+
 struct sc8180x_boot {
  struct sc_rx_audit rx_reject;
  bool rx_reject_valid;
@@ -221,6 +294,7 @@ struct sc8180x_boot {
 	struct reset_control *reset[2];
 	struct icc_path *icc[2];
 	bool uhd_bw_active;
+	u32 cur_bw_avg, cur_bw_peak;
 	unsigned long max_rate, cur_rate;
 	u32 max_corner, cur_corner;
 	u32 opp_valid_mask;
@@ -250,6 +324,12 @@ struct sc8180x_boot {
 	bool session_mode;
 	struct iris_inst *sessions[2];
 	struct iris_inst *active_session;
+	spinlock_t sessions_lock;
+	struct sc8180x_session *active_sessions[SC_MAX_SESSIONS];
+	u32 active_session_count;
+	u32 session_errors;
+	u32 drc_events;
+	u64 total_iova_bytes;
 	struct completion session_done;
 	u32 session_expected, session_opens, session_ends, session_rounds;
 	u32 session_reply_type, session_reply_id, session_reply_error;
@@ -328,7 +408,83 @@ struct sc8180x_boot {
 	} output[2];
 	struct sc_pool_buffer pool[2 * SC_POOL_MAX];
 };
-static int sc_async_message(struct sc8180x_boot *b,const u32 *p);
+static int sc_async_message(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *p);
+static int sc_async_requeue_hidden(struct sc8180x_boot *b, struct sc8180x_session *s, u32 slot);
+
+static struct sc8180x_session *sc_lookup_session(struct sc8180x_boot *b, u32 sid)
+{
+	unsigned long flags;
+	unsigned int i;
+	struct sc8180x_session *found = NULL;
+
+	if (!sid)
+		return NULL;
+	spin_lock_irqsave(&b->sessions_lock, flags);
+	for (i = 0; i < SC_MAX_SESSIONS; i++) {
+		if (b->active_sessions[i] && b->active_sessions[i]->sid == sid) {
+			found = b->active_sessions[i];
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&b->sessions_lock, flags);
+	return found;
+}
+
+static void sc_capture_session_reject(struct sc8180x_boot *b, struct sc8180x_session *s,
+				      const u32 *reply, int ret)
+{
+	if (!ret)
+		return;
+	if (sc_rx_audit_capture(&b->rx_reject, reply, IFACEQ_CORE_PKT_SIZE, ret,
+				s ? s->sid : READ_ONCE(b->session_owner_id),
+				s ? READ_ONCE(s->pipe_input_token) : READ_ONCE(b->pipe_input_token),
+				s ? READ_ONCE(s->frame_coded_bytes) : READ_ONCE(b->frame_coded_bytes),
+				s ? lower_32_bits(s->frame_input_iova) : lower_32_bits(b->frame_input_iova),
+				s ? s->format.codec : b->format.codec)) {
+		b->rejected_config_property = s ? READ_ONCE(s->last_config_property) : READ_ONCE(b->last_config_property);
+		b->rejected_config_port = s ? READ_ONCE(s->last_config_port) : READ_ONCE(b->last_config_port);
+		smp_store_release(&b->rx_reject_valid, true);
+		dev_err(b->core.dev,
+			"SC8180X RX reject ret=%d bytes=%u captured=%u sid=%u codec=%#x expected_tag=%u expected_len=%u expected_addr=%#x last_config_property=%#x last_config_port=%u raw_le=%*phN\n",
+			ret, b->rx_reject.bytes, b->rx_reject.copied_bytes, b->rx_reject.session_id,
+			b->rx_reject.codec, b->rx_reject.expected_token, b->rx_reject.expected_input_bytes,
+			b->rx_reject.expected_input_address, b->rejected_config_property, b->rejected_config_port,
+			min_t(unsigned int, b->rx_reject.copied_bytes, 64),
+			b->rx_reject.words);
+	} else {
+		dev_err_ratelimited(b->core.dev,
+			"SC8180X session reject ret=%d sid=%u type=%#x bytes=%u raw_le=%*phN\n",
+			ret, s ? s->sid : 0, reply[1], reply[0],
+			min_t(unsigned int, reply[0], 32), reply);
+	}
+}
+
+static void sc_session_fault(struct sc8180x_boot *b, struct sc8180x_session *s, int err)
+{
+	unsigned long flags;
+
+	if (!s || err >= 0)
+		return;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	if (!s->pipe.error)
+		s->pipe.error = err;
+	if (!s->result)
+		s->result = err;
+	if (!s->fault_counted) {
+		s->fault_counted = true;
+		WRITE_ONCE(b->session_errors, b->session_errors + 1);
+	}
+	WRITE_ONCE(s->failed, true);
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	complete(&s->cmd_done);
+	complete(&s->frame_sequence_done);
+	complete(&s->frame_input_done);
+	complete(&s->frame_output_done);
+	complete(&s->eos_input_done);
+	complete(&s->eos_output_done);
+	if (s->inst)
+		iris_sc_async_wake(s->inst);
+}
 
 static void sc_no_recovery(struct work_struct *work)
 {
@@ -342,6 +498,7 @@ struct sc8180x_boot *iris_sc_boot_alloc(struct device *dev)
 	if (!b)
 		return NULL;
 	spin_lock_init(&b->pipe_lock);
+	spin_lock_init(&b->sessions_lock);
 	b->core.dev = dev;
 	b->pdata = sm8150_data;
  sc_format_init(&b->format,1280,720,SC_NEXT_H264);
@@ -409,8 +566,9 @@ bool iris_sc_boot_suspend_idle(struct sc8180x_boot *b)
 		return false;
 	if (mutex_trylock(&b->session_lock)) {
 		idle = iris_sc_boot_ready(core) && list_empty(&core->instances) &&
-		       !b->active_session && !b->session_owner_id && !b->dma_owned &&
-		       !b->session_result && !READ_ONCE(b->session_expected) &&
+		       !b->active_session_count && !b->active_session &&
+		       !b->total_iova_bytes && !b->dma_owned &&
+		       !READ_ONCE(b->session_expected) &&
 		       atomic_read(&b->irq_enabled) && cmd && msg &&
 		       READ_ONCE(cmd->read_idx) == READ_ONCE(cmd->write_idx) &&
 		       READ_ONCE(msg->read_idx) == READ_ONCE(msg->write_idx);
@@ -499,7 +657,7 @@ ssize_t iris_sc_boot_status(struct sc8180x_boot *b, char *buf)
 	    "req_min_output=%u req_min_output2=%u pool_submitted=%u pool_verified=%u pool_cycles=%u "
 	    "pool_seen0=%#x pool_seen1=%#x dma_owned=%u pool_requeues=%u pool_reused_frames=%u "
 	    "source_events=%u staged_frames=%u staged_deliveries=%u host_drains=%u host_resumes=%u firmware_eos_disabled=%u eos_iris1=%u eos_alloc_zero=%u frame_corruptions=%u frame_corrupt_flags=%#x decoder_restarts=%u resume_refills=%u held_sources=%u start_noops=%u long_stream=%u frame_limit=%u cmd_wraps=%u msg_wraps=%u async_stops=%u async_pending=%u async_rejected=%u async_completed=%u fixture_verification=%u frame_completed=%u eos_requests=%u eos_ebds=%u eos_fbds=%u eos_completed=%u frame_picture=%u frame_idr_outputs=%u frame_p_outputs=%u frame_coded_bytes=%u frame_preloads=%u frame_inputs=%u frame_ebds=%u frame_sequences=%u frame_continues=%u "
-	    "frame_acks=%u frame_outputs=%u frame_verified=%u frame_ebd_bytes=%u frame_session_inputs=%u frame_result=%d frame_sha256=%*phN bridge_jobs=%u bridge_copied=%u bridge_completed=%u bridge_errors=%u bridge_input_sha256=%*phN core_hz=%lu mmcx=%u dvfs_transitions=%u; resources held until reboot\n",
+	    "frame_acks=%u frame_outputs=%u frame_verified=%u frame_ebd_bytes=%u frame_session_inputs=%u frame_result=%d frame_sha256=%*phN bridge_jobs=%u bridge_copied=%u bridge_completed=%u bridge_errors=%u bridge_input_sha256=%*phN core_hz=%lu mmcx=%u dvfs_transitions=%u active_sessions=%u session_errors=%u drc_events=%u; resources held until reboot\n",
 	    b->result, b->ctrl_status, completion_done(&b->core.core_init_done), b->decode_codecs, b->packets,
 	    b->core.command_queue.qhdr ? READ_ONCE(b->core.command_queue.qhdr->read_idx) : 0,
 	    b->core.command_queue.qhdr ? READ_ONCE(b->core.command_queue.qhdr->write_idx) : 0,
@@ -542,23 +700,49 @@ ssize_t iris_sc_boot_status(struct sc8180x_boot *b, char *buf)
 	    READ_ONCE(b->frame_outputs), READ_ONCE(b->frame_verified), READ_ONCE(b->frame_ebd_bytes), READ_ONCE(b->frame_session_inputs), READ_ONCE(b->frame_result),
 	    SHA256_DIGEST_SIZE, b->frame_digest, READ_ONCE(b->bridge_jobs), READ_ONCE(b->bridge_copied),
 	    READ_ONCE(b->bridge_completed), READ_ONCE(b->bridge_errors), SHA256_DIGEST_SIZE, b->bridge_input_digest,
-	    READ_ONCE(b->cur_rate), READ_ONCE(b->cur_corner), READ_ONCE(b->dvfs_transitions));
+	    READ_ONCE(b->cur_rate), READ_ONCE(b->cur_corner), READ_ONCE(b->dvfs_transitions),
+	    READ_ONCE(b->active_session_count), READ_ONCE(b->session_errors),
+	    READ_ONCE(b->drc_events));
 }
 
 /* Cached diagnostics only: no MMIO, firmware commands or implicit bootstrap. */
-ssize_t iris_sc_format_status(struct sc8180x_boot *b,char *buf)
+ssize_t iris_sc_format_status(struct sc8180x_boot *b, char *buf)
 {
- if(b->core.sc8180x_reorder) {
-  unsigned long flags;u64 submitted,acked,received,delivered;u32 active,eos,last_token,generation;
-  spin_lock_irqsave(&b->pipe_lock,flags);
-  submitted=b->pipe.submitted;acked=b->pipe.acked;received=b->pipe.received;
-  delivered=b->pipe.delivered;active=b->pipe.active;eos=b->pipe.last;
-  last_token=b->pipe.last_token;generation=READ_ONCE(b->output_generation_highwater);
-  spin_unlock_irqrestore(&b->pipe_lock,flags);
-  return sysfs_emit(buf,"experimental=1 reorder=1 submitted=%llu ebd=%llu fbd=%llu delivered=%llu outstanding=%u last=%u last_token=%u output_generation=%u hardware_validated=0\n",submitted,acked,received,delivered,active,eos,last_token,generation);
- }
- return sysfs_emit(buf,"experimental=1 codec=%#x width=%u height=%u stride=%u scanlines=%u uv_lines=%u capture_bytes=%u visible_bytes=%u input_bytes=%u output_req=%u output2_req=%u persist_req=%u scratch_req=%u scratch1_req=%u output_count=%u output2_count=%u persist0_req=%u scratch2_req=%u hardware_validated=0\n",
-  b->format.codec,b->format.width,b->format.height,b->format.stride,b->format.scanlines,b->format.uv_lines,b->format.capture_size,b->format.visible_size,SC_FRAME_INPUT_SIZE,b->req_output,b->req_output2,b->req_persist,b->req_scratch,b->req_scratch1,b->req_min_output,b->req_min_output2,b->core.sc_req_internal[0],b->core.sc_req_internal[4]);
+	if (b->core.sc8180x_reorder) {
+		unsigned long flags, sflags;
+		u64 submitted = 0, acked = 0, received = 0, delivered = 0;
+		u32 active = 0, eos = 0, last_token = 0, generation = READ_ONCE(b->output_generation_highwater);
+		unsigned int i;
+
+		spin_lock_irqsave(&b->sessions_lock, flags);
+		for (i = 0; i < SC_MAX_SESSIONS; i++) {
+			struct sc8180x_session *s = b->active_sessions[i];
+
+			if (!s)
+				continue;
+			spin_lock_irqsave(&s->pipe_lock, sflags);
+			submitted += s->pipe.submitted;
+			acked += s->pipe.acked;
+			received += s->pipe.received;
+			delivered += s->pipe.delivered;
+			active += s->pipe.active;
+			eos += s->pipe.last;
+			if (s->pipe.last_token > last_token)
+				last_token = s->pipe.last_token;
+			spin_unlock_irqrestore(&s->pipe_lock, sflags);
+		}
+		spin_unlock_irqrestore(&b->sessions_lock, flags);
+		return sysfs_emit(buf,
+			"experimental=1 reorder=1 submitted=%llu ebd=%llu fbd=%llu delivered=%llu outstanding=%u last=%u last_token=%u output_generation=%u hardware_validated=0\n",
+			submitted, acked, received, delivered, active, eos, last_token, generation);
+	}
+	return sysfs_emit(buf,
+		"experimental=1 codec=%#x width=%u height=%u stride=%u scanlines=%u uv_lines=%u capture_bytes=%u visible_bytes=%u input_bytes=%u output_req=%u output2_req=%u persist_req=%u scratch_req=%u scratch1_req=%u output_count=%u output2_count=%u persist0_req=%u scratch2_req=%u hardware_validated=0\n",
+		b->format.codec, b->format.width, b->format.height, b->format.stride,
+		b->format.scanlines, b->format.uv_lines, b->format.capture_size,
+		b->format.visible_size, SC_FRAME_INPUT_SIZE, b->req_output, b->req_output2,
+		b->req_persist, b->req_scratch, b->req_scratch1, b->req_min_output,
+		b->req_min_output2, b->core.sc_req_internal[0], b->core.sc_req_internal[4]);
 }
 
 static int sc_queues(struct sc8180x_boot *b)
@@ -757,6 +941,8 @@ static int sc_power(struct sc8180x_boot *b)
 	codec_hz = clk_get_rate(b->clk[5]);
 	WRITE_ONCE(b->cur_rate, boot_rate);
 	WRITE_ONCE(b->cur_corner, boot_corner);
+	b->cur_bw_avg = video_mem_avg;
+	b->cur_bw_peak = 0;
 	dev_info(dev, "SC8180X perf active profile=%u core_hz=%lu codec_hz=%lu mmcx=%u max_hz=%lu dynamic=%u video_mem_avg_kbps=%u\n",
 		 sc_test_perf_profile, core_hz, codec_hz, boot_corner, max_rate,
 		 READ_ONCE(sc_dynamic_freq), video_mem_avg);
@@ -794,167 +980,66 @@ static int sc_firmware(struct sc8180x_boot *b, const struct firmware *fw, void *
 		return ret;
 	return qcom_scm_mem_protect_video_var(0, 0x25800000, 0x1000000, 0x24800000);
 }
-/* EOS has separate completions; it cannot satisfy a coded frame's EBD/FBD. */
-static int sc_eos_message(struct sc8180x_boot *b, const u32 *p)
-{
- u32 sid = READ_ONCE(b->session_owner_id), slot, index, bit;
- if (!b->core.sc8180x_eos_test || !READ_ONCE(b->eos_armed) || !sid)
-  return -EPROTO;
- print_hex_dump(KERN_INFO, "SC8180X EOS reply: ", DUMP_PREFIX_NONE, 16, 4,
-                p, min_t(u32, p[0], 128), false);
- if (p[1] == 0x221007) {
-  if (b->eos_ebd_seen || !sc_frame_eos_ebd_ok(p, p[0], sid,
-      SC_FRAME_EOS_ADDR(&b->core, lower_32_bits(b->frame_input_iova))))
-   return -EPROTO;
-  b->eos_ebd_seen = true;
-  b->eos_ebds++;
-  complete(&b->eos_input_done);
- } else if (p[1] == 0x221008) {
-  if (b->eos_fbd_seen || p[0] < 100 || p[0] > 128 ||
-      !sc_pool_output_tag_valid(p[21], SC_POOL_MODE(&b->core)))
-   return -EPROTO;
-  slot = sc_pool_output_slot(p[21], SC_POOL_MODE(&b->core));
-  if (slot >= b->pool_count[1] || p[21] != b->pool_output_tag[slot])
-   return -EPROTO;
-  index = SC_POOL_MAX + slot;bit = BIT(slot);
-  if (!b->pool[index].cpu || b->pool_seen[1] & bit ||
-      sc_pool_empty_reply_flags(p, p[0], sid, 1, p[21],
-        lower_32_bits(b->pool[index].iova), b->pool[index].size, 1, 1))
-   return -EPROTO;
-  b->pool_seen[1] |= bit;
-  b->pool_verified++;
-  b->eos_output_slot = slot;
-  b->eos_fbd_seen = true;
-  b->eos_fbds++;
-  complete(&b->eos_output_done);
- } else {
-  return -EPROTO;
- }
- return 0;
-}
 
-/* Serialized coded-frame replies; only the process worker recycles OUTPUT2. */
-static int sc_frame_message(struct sc8180x_boot *b, const u32 *p)
-{
- u32 sid = READ_ONCE(b->session_owner_id), index, bit;
- int ret = -EPROTO;
- if (!READ_ONCE(b->frame_armed) || !sid)
-  goto bad;
- if (p[1] == 0x21001) {
-  if (b->frame_sequence_seen ||
-      !sc_next_sequence(p, p[0], sid, &b->format))
-   goto bad;
-  b->frame_sequence_seen = true;
-  b->frame_sequences++;
-  b->session_events++;
-  b->session_event_id = p[3]; b->session_event_data1 = p[4];
-  b->session_event_data2 = p[5]; b->session_event_ext = p[6];
-  complete(&b->frame_sequence_done);
- } else if (p[1] == 0x221007) {
-  if (b->frame_input_seen || !b->frame_input ||
-      !sc_frame_ebd_size_ok(p, p[0], sid, lower_32_bits(b->frame_input_iova), b->frame_coded_bytes))
-   goto bad;
-  b->frame_input_seen = true;
-  b->frame_ebd_bytes = p[0];
-  b->frame_ebds++;
-  complete(&b->frame_input_done);
- } else if (p[1] == 0x22100d) {
-  if (!b->frame_continued || b->frame_ack_seen || p[0] != 16 || p[2] != sid || p[3])
-   goto bad;
-  b->frame_ack_seen = true;
-  b->frame_acks++;
- } else if (p[1] == 0x221008) {
-  if (p[0] < 100 || p[0] > 128 || p[3] != 1 ||
-      !sc_pool_output_tag_valid(p[21], SC_POOL_MODE(&b->core)) ||
-      sc_pool_output_slot(p[21], SC_POOL_MODE(&b->core)) >= b->pool_count[1] ||
-      !b->frame_continued || b->frame_output_seen || !b->frame_visible)
-   goto bad;
-  index = sc_pool_output_slot(p[21], SC_POOL_MODE(&b->core));
-  if (b->core.sc8180x_recycle_output && p[21] != READ_ONCE(b->pool_output_tag[index]))
-   goto bad;
-  b->frame_output_slot = index;
-  bit = BIT(index); index += SC_POOL_MAX;
-  if (!b->pool[index].cpu || (b->pool_seen[1] & bit))
-   goto bad;
-  ret = sc_next_output(p, p[0], sid, lower_32_bits(b->pool[index].iova), b->pool[index].size, &b->format);
-  if (ret == -EBADMSG) {
-   b->frame_corruptions++;
-   b->frame_corrupt_flags = p[8];
-  }
-  if (ret)
-   goto bad;
-  b->frame_picture = p[22];
-  dma_rmb();
-  sc_next_read_visible(b->frame_visible, b->pool[index].cpu, &b->format);
-  b->pool_seen[1] |= bit;
-  b->pool_verified++;
-  if (b->core.sc8180x_recycle_output && p[21] >= 32)
-   b->pool_reused_frames++;
-  b->frame_output_seen = true;
-  b->frame_outputs++;
-  if (b->frame_picture == 1 || b->frame_picture == 8)
-   b->frame_idr_outputs++;
-  else
-   b->frame_p_outputs++;
-  complete(&b->frame_output_done);
- } else {
-  goto bad;
- }
- return 0;
-bad:
- dev_err(b->core.dev, "SC8180X frame reply rejected type=%#x bytes=%u sid=%u ret=%d; DMA held\n",
-         p[1], p[0], sid, ret);
- print_hex_dump(KERN_ERR, "SC8180X frame: ", DUMP_PREFIX_NONE, 16, 4,
-                p, min_t(u32, p[0], 192), false);
- return ret;
-}
-
-static int sc_check_pool_fbd(struct sc8180x_boot *b, const u32 *p)
+static int sc_check_pool_fbd(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *p)
 {
 	u32 stream, tag, slot, index, bit, alloc_len, expected;
+	unsigned long flags;
 	int ret = -EPROTO;
-	if (p[0] < 100 || p[0] > 128)
+
+	if (!s || p[0] < 100 || p[0] > 128)
 		goto bad;
 	stream = p[3];
 	tag = p[21];
-	if (stream > 1 || (stream == 0 && !b->single_stream_ubwc && tag < 32))
+	if (stream > 1 || (stream == 0 && !s->single_stream_ubwc && tag < 32))
 		goto bad;
-	slot = (stream || b->single_stream_ubwc) ?
+	slot = (stream || s->single_stream_ubwc) ?
 	       sc_pool_output_slot(tag, SC_POOL_MODE(&b->core)) : tag - 32;
-	if (slot >= b->pool_count[stream] || slot >= SC_POOL_MAX)
+	if (slot >= s->pool_count[stream] || slot >= SC_POOL_MAX)
 		goto bad;
-	if ((stream || b->single_stream_ubwc) && b->core.sc8180x_recycle_output &&
-	    (!sc_pool_output_tag_valid(tag, SC_POOL_MODE(&b->core)) || tag != READ_ONCE(b->pool_output_tag[slot])))
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	if ((stream || s->single_stream_ubwc) && b->core.sc8180x_recycle_output &&
+	    (!sc_pool_output_tag_valid(tag, SC_POOL_MODE(&b->core)) || tag != s->pool_output_tag[slot])) {
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
 		goto bad;
+	}
 	index = stream * SC_POOL_MAX + slot;
 	bit = BIT(slot);
-	if (!b->pool[index].cpu || (b->pool_seen[stream] & bit))
+	if (!s->pool[index].cpu || (s->pool_seen[stream] & bit)) {
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
 		goto bad;
-	expected = READ_ONCE(b->session_expected);
-	alloc_len = b->pool[index].size;
-	/* VP9 STOP can return an empty buffer with alloc_len set to zero.
-	 * The queue tag and DMA address still identify the allocation.
-	 */
-	if (sc_codec_is_vpx(b->format.codec) && expected == HFI_MSG_SESSION_STOP &&
+	}
+	expected = READ_ONCE(s->cmd_expected);
+	alloc_len = s->pool[index].size;
+	if (sc_codec_is_vpx(s->format.codec) &&
+	    (expected == HFI_MSG_SESSION_STOP || expected == HFI_MSG_SESSION_FLUSH) &&
 	    !p[12])
 		alloc_len = 0;
-	/* Observed coded STOP empty returns carry nonzero view metadata. Only
-	 * ignore it after this fixture frame was verified and while STOP waits.
-	 * Nonempty frame validation and every ownership/error field stay strict.
-	 */
-	ret = sc_pool_empty_reply_fields(p, p[0], READ_ONCE(b->session_owner_id), stream, tag,
-				 lower_32_bits(b->pool[index].iova), alloc_len,
-				 b->core.sc8180x_decode_test && SC_FRAME_DONE(b) &&
-				 SC_FRAME_DONE(b) == READ_ONCE(b->frame_inputs) &&
-				 (expected == HFI_MSG_SESSION_STOP ||
-				  (b->core.sc8180x_eos_test && READ_ONCE(b->eos_armed))));
+	{
+		u32 exp_flags = 0;
+
+		if (expected == HFI_MSG_SESSION_FLUSH && !(p[8] & ~(0x20000000u | 0x200u | 1u)))
+			exp_flags = p[8];
+		ret = sc_pool_empty_reply_flags(p, p[0], s->sid, stream, tag,
+					lower_32_bits(s->pool[index].iova), alloc_len,
+					b->core.sc8180x_decode_test &&
+					(expected == HFI_MSG_SESSION_STOP ||
+					 expected == HFI_MSG_SESSION_FLUSH),
+					exp_flags);
+	}
+	if (!ret) {
+		s->pool[index].fw_readonly = false;
+		s->pool[index].user_returned = false;
+		s->pool_seen[stream] |= bit;
+		b->pool_verified++;
+	}
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
 	if (ret)
 		goto bad;
-	b->pool_seen[stream] |= bit;
-	b->pool_verified++;
 	return 0;
 bad:
-	dev_err(b->core.dev, "SC8180X pool FBD rejected ret=%d size=%u; DMA retained\n", ret, p[0]);
+	dev_err(b->core.dev, "SC8180X pool FBD rejected sid=%u ret=%d size=%u; DMA retained\n",
+		s ? s->sid : 0, ret, p[0]);
 	print_hex_dump(KERN_ERR, "SC8180X pool FBD: ", DUMP_PREFIX_NONE, 16, 4,
 		       p, min_t(u32, p[0], 128), false);
 	return ret;
@@ -963,10 +1048,10 @@ bad:
 /* Diagnostic copies only: no packet rejection, DMA ownership change or new
  * firmware command. Post-run userspace checks the exact saved reply fields.
  */
-static void sc_cache_fbd(struct sc8180x_boot *b, const u32 *reply)
+static void sc_cache_fbd(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *reply)
 {
 	u32 n, i;
-	if (!b->capture_fbd)
+	if (!b->capture_fbd || !s)
 		return;
 	mutex_lock(&b->fbd_lock);
 	n = b->fbd_count;
@@ -974,10 +1059,10 @@ static void sc_cache_fbd(struct sc8180x_boot *b, const u32 *reply)
 		b->fbd_overflow = true;
 		goto out;
 	}
-	b->fbd[n].owner = READ_ONCE(b->session_owner_id);
+	b->fbd[n].owner = s->sid;
 	b->fbd[n].bytes = reply[0];
 	b->fbd[n].words = min_t(u32, reply[0] / sizeof(u32), ARRAY_SIZE(b->fbd[n].packet));
-	for (i = 0; i < ARRAY_SIZE(b->output); i++) {
+	for (i = 0; i < ARRAY_SIZE(s->output); i++) {
 		if (b->core.sc8180x_fill_pool) {
 			u32 base = i ? 0 : 32, slot = 0, index;
 
@@ -988,11 +1073,11 @@ static void sc_cache_fbd(struct sc8180x_boot *b, const u32 *reply)
 			    reply[21] - base < SC_POOL_MAX)
 				slot = reply[21] - base;
 			index = i * SC_POOL_MAX + slot;
-			b->fbd[n].iovas[i] = lower_32_bits(READ_ONCE(b->pool[index].iova));
-			b->fbd[n].sizes[i] = READ_ONCE(b->pool[index].size);
+			b->fbd[n].iovas[i] = lower_32_bits(READ_ONCE(s->pool[index].iova));
+			b->fbd[n].sizes[i] = READ_ONCE(s->pool[index].size);
 		} else {
-			b->fbd[n].iovas[i] = lower_32_bits(READ_ONCE(b->output[i].iova));
-			b->fbd[n].sizes[i] = READ_ONCE(b->output[i].size);
+			b->fbd[n].iovas[i] = lower_32_bits(READ_ONCE(s->output[i].iova));
+			b->fbd[n].sizes[i] = READ_ONCE(s->output[i].size);
 		}
 	}
 	memcpy(b->fbd[n].packet, reply, b->fbd[n].words * sizeof(u32));
@@ -1024,255 +1109,286 @@ ssize_t iris_sc_fill_replies(struct sc8180x_boot *b, char *buf)
 
 static int sc_parse_reply(struct sc8180x_boot *b)
 {
- struct iris_core *c=&b->core;
- u32 *reply=(u32 *)c->response_packet;
- bool sequence_change=reply[1]==HFI_MSG_EVENT_NOTIFY && reply[0]>=16 &&
-                      reply[3]==HFI_EVENT_SESSION_SEQUENCE_CHANGED;
- bool release_ref = b->single_stream_ubwc && reply[1] == HFI_MSG_EVENT_NOTIFY &&
-                    reply[0] >= 36 && reply[3] == 0x1000006;
- if(c->sc8180x_reorder && READ_ONCE(b->frame_armed) &&
-    (sequence_change || release_ref || reply[1]==0x221007 || reply[1]==0x22100d ||
-     (reply[1]==0x221008 && reply[0]>=100 && (reply[13] || (reply[8]&1) || (reply[8]&0x20000000))))) {
-  int parsed=sc_async_message(b,reply);
-  if(parsed)iris_sc_async_fault(READ_ONCE(b->active_session),parsed);
-  iris_sc_async_wake(READ_ONCE(b->active_session));
-  return parsed;
+ struct iris_core *c = &b->core;
+ u32 *reply = (u32 *)c->response_packet;
+ struct sc8180x_session *s = NULL;
+ bool sequence_change = reply[1] == HFI_MSG_EVENT_NOTIFY && reply[0] >= 16 &&
+                        reply[3] == HFI_EVENT_SESSION_SEQUENCE_CHANGED;
+ bool release_ref;
+
+ if (reply[1] == 0x20001) {
+  if (completion_done(&c->core_init_done) || reply[0] < 28 || reply[2] || !reply[3] ||
+      reply[4] != 0x1009 || !(reply[5] & BIT(1)))
+   return -EPROTO;
+  b->decode_codecs = reply[5];
+  iris_hfi_gen1_process_packet(c, c->response_packet);
+  return c->state == IRIS_CORE_ERROR ? -EIO : 0;
  }
-	if (c->sc8180x_eos_test && READ_ONCE(b->eos_armed) &&
-	    ((reply[1] == 0x221007 && reply[0] >= 36 && !reply[4]) ||
-	     (reply[1] == 0x221008 && reply[0] >= 100 && (reply[8] & 1)))) {
-		if (reply[1] == 0x221008) {
-			b->session_fill_dones++;
-			sc_cache_fbd(b, reply);
-		}
-		return sc_eos_message(b, reply);
-	}
-	if (c->sc8180x_decode_test &&
-	    (sequence_change || reply[1] == 0x221007 || reply[1] == 0x22100d ||
-	     (reply[1] == 0x221008 && reply[0] >= 100 && reply[13]))) {
-		if (reply[1] == 0x221008) {
-			b->session_fill_dones++;
-			sc_cache_fbd(b, reply);
-		}
-		return sc_frame_message(b, reply);
-	}
-	if (reply[1] == 0x20001) {
-		if (completion_done(&c->core_init_done) || reply[0] < 28 || reply[2] || !reply[3] ||
-		    reply[4] != 0x1009 || !(reply[5] & BIT(1)))
-			return -EPROTO;
-		b->decode_codecs = reply[5];
-	} else if (b->session_mode && (reply[1] == HFI_MSG_SYS_SESSION_INIT ||
-				      reply[1] == HFI_MSG_SYS_SESSION_END)) {
-		struct iris_inst *inst;
-		u32 min_size = reply[1] == HFI_MSG_SYS_SESSION_INIT ? 20 : 16;
-		if (reply[0] < min_size)
-			return -EPROTO;
-		/* Lookup under core->lock pairs with file release unlinking the
-		 * instance. Existing IRQ users are waited out before host free;
-		 * IRQs starting after unlink must never dereference a cached owner.
-		 */
-		inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : READ_ONCE(b->active_session);
-		WRITE_ONCE(b->session_reply_type, reply[1]);
-		WRITE_ONCE(b->session_reply_id, reply[2]);
-		WRITE_ONCE(b->session_reply_error, reply[3]);
-		if (!inst || inst != READ_ONCE(b->active_session) ||
-		    reply[1] != READ_ONCE(b->session_expected) ||
-		    reply[2] != inst->session_id || completion_done(&inst->completion))
-			return -EPROTO;
-		if (reply[3])
-			return -EREMOTEIO;
-		iris_hfi_gen1_process_packet(c, c->response_packet);
-		if (!completion_done(&inst->completion) || inst->state == IRIS_INST_ERROR)
-			return -EPROTO;
-		if (reply[1] == HFI_MSG_SYS_SESSION_INIT)
-			b->session_opens++;
-		else
-			b->session_ends++;
-		return 0;
-	} else if (b->session_mode && reply[1] == HFI_MSG_SESSION_PROPERTY_INFO) {
-		struct iris_inst *inst;
-		u32 output = 0, output2 = 0, persist = 0, scratch = 0, scratch1 = 0;
-		u32 min_output = 0, min_output2 = 0;
+ if (reply[1] == HFI_MSG_EVENT_NOTIFY && reply[0] >= 24 && reply[3] == HFI_EVENT_SYS_ERROR) {
+  WRITE_ONCE(b->session_event_id, reply[3]);
+  WRITE_ONCE(b->session_event_data1, reply[4]);
+  WRITE_ONCE(b->session_event_data2, reply[5]);
+  WRITE_ONCE(b->session_event_ext, reply[0] >= 28 ? reply[6] : 0);
+  b->session_events++;
+  dev_err(c->dev, "SC8180X SYS_ERROR data=%#x,%#x ext=%#x\n",
+          reply[4], reply[5], reply[0] >= 28 ? reply[6] : 0);
+  return -EPROTO;
+ }
 
-		if (reply[0] < 52 || reply[0] > 1044 || (reply[0]/4-5)%8 || reply[3] != 1 || reply[4] != 0x202001)
-			return -EPROTO;
-		inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : READ_ONCE(b->active_session);
-		WRITE_ONCE(b->session_reply_type, reply[1]);
-		WRITE_ONCE(b->session_reply_id, reply[2]);
-		if (!inst || inst != READ_ONCE(b->active_session) ||
-		    READ_ONCE(b->session_expected) != HFI_MSG_SESSION_PROPERTY_INFO ||
-		    reply[2] != inst->session_id || completion_done(&inst->completion))
-			return -EPROTO;
-        {
-         u32 outputs[2],internals[5],counts[2];
-         int parsed=sc_next_parse_requirements(reply,reply[0],&b->format,outputs,internals,counts);
-         if(parsed)return parsed;
-         /* Venus computes VP9 SCRATCH_1 (type 7) with 8-bit multipliers before
-          * the first Profile 2 keyframe updates session bit_depth to 10 (+25..37.5%).
-          * Headroom here keeps the keyframe sequence-change check sufficient so
-          * firmware does not zero host OUTPUT/OUTPUT2 sizes before CONTINUE. */
-         if (b->format.codec == SC_NEXT_VP9 && b->format.bit_depth == 10 &&
-             internals[3]) {
-          u32 padded = ALIGN(internals[3] * 2u, PAGE_SIZE);
-          u32 limit = sc_internal_limit(&b->format, HFI_BUFFER_INTERNAL_SCRATCH_1);
-          if (padded > internals[3] && padded <= limit)
-           internals[3] = padded;
-         }
-         output=outputs[0];output2=outputs[1];persist=internals[1];scratch=internals[2];scratch1=internals[3];
-         memcpy(c->sc_req_internal,internals,sizeof(internals));
-         min_output=counts[0];min_output2=counts[1];
-        }
-		WRITE_ONCE(b->req_output, output);
-		WRITE_ONCE(b->req_output2, output2);
-		WRITE_ONCE(b->req_persist, persist);
-		WRITE_ONCE(b->req_scratch, scratch);
-		WRITE_ONCE(b->req_scratch1, scratch1);
-		WRITE_ONCE(b->req_min_output, min_output);
-		WRITE_ONCE(b->req_min_output2, min_output2);
-		if (b->single_stream_ubwc) {
-			u32 alloc_out = min_t(u32, max(min_output + 4u, 6u), SC_POOL_MAX);
-			if (!min_output || min_output > SC_POOL_MAX || min_output2 || output2)
-				return -EPROTO;
-			WRITE_ONCE(b->req_min_output, alloc_out);
-			min_output = alloc_out;
-		} else if (c->sc8180x_fill_pool && (!min_output || min_output > SC_POOL_MAX ||
-					   !min_output2 || min_output2 > SC_POOL_MAX)) {
-			return -EPROTO;
-		}
-		c->sc_req_output[0]=output;c->sc_req_output[1]=output2;
- 
- c->sc_req_count[0]=min_output;c->sc_req_count[1]=min_output2;
- b->session_queries++;
-		complete(&inst->completion);
-		return 0;
-	} else if (b->session_mode && reply[1] == HFI_MSG_SESSION_LOAD_RESOURCES) {
-		struct iris_inst *inst;
+ if (b->session_mode && reply[0] >= 12) {
+  s = sc_lookup_session(b, reply[2]);
+  if (!s && reply[2]) {
+   dev_warn_ratelimited(c->dev,
+                        "SC8180X ignoring late packet type=%#x sid=%u size=%u\n",
+                        reply[1], reply[2], reply[0]);
+   return 0;
+  }
+ }
 
-		if (reply[0] < 16)
-			return -EPROTO;
-		inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : READ_ONCE(b->active_session);
-		WRITE_ONCE(b->session_reply_type, reply[1]);
-		WRITE_ONCE(b->session_reply_id, reply[2]);
-		WRITE_ONCE(b->session_reply_error, reply[3]);
-		if (!inst || inst != READ_ONCE(b->active_session) ||
-		    READ_ONCE(b->session_expected) != HFI_MSG_SESSION_LOAD_RESOURCES ||
-		    reply[2] != inst->session_id || completion_done(&inst->completion))
-			return -EPROTO;
-		if (reply[3])
-			return -EREMOTEIO;
-		b->session_loads++;
-		complete(&inst->completion);
-		return 0;
-	} else if (b->session_mode && reply[1] == HFI_MSG_SESSION_START) {
-		struct iris_inst *inst;
+ if (c->sc8180x_reorder && s && READ_ONCE(s->frame_armed)) {
+  u32 exp = READ_ONCE(s->cmd_expected);
+  bool draining_pool = exp == HFI_MSG_SESSION_STOP || exp == HFI_MSG_SESSION_FLUSH;
 
-		if (reply[0] < 16)
-			return -EPROTO;
-		inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : READ_ONCE(b->active_session);
-		WRITE_ONCE(b->session_reply_type, reply[1]);
-		WRITE_ONCE(b->session_reply_id, reply[2]);
-		WRITE_ONCE(b->session_reply_error, reply[3]);
-		if (!inst || inst != READ_ONCE(b->active_session) ||
-		    READ_ONCE(b->session_expected) != HFI_MSG_SESSION_START ||
-		    reply[2] != inst->session_id || completion_done(&inst->completion))
-			return -EPROTO;
-		if (reply[3])
-			return -EREMOTEIO;
-		b->session_starts++;
-		complete(&inst->completion);
-		return 0;
-	} else if (b->session_mode && reply[1] == HFI_MSG_SESSION_STOP) {
-		struct iris_inst *inst;
+  release_ref = s->single_stream_ubwc && reply[1] == HFI_MSG_EVENT_NOTIFY &&
+                reply[0] >= 36 && reply[3] == 0x1000006;
+  if (sequence_change || release_ref || reply[1] == 0x221007 || reply[1] == 0x22100d ||
+      (reply[1] == 0x221008 && reply[0] >= 100 &&
+       (reply[13] || (!draining_pool && ((reply[8] & 1) || (reply[8] & 0x20000000)))))) {
+   int parsed = sc_async_message(b, s, reply);
 
-		if (reply[0] < 16)
-			return -EPROTO;
-		inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : READ_ONCE(b->active_session);
-		WRITE_ONCE(b->session_reply_type, reply[1]);
-		WRITE_ONCE(b->session_reply_id, reply[2]);
-		WRITE_ONCE(b->session_reply_error, reply[3]);
-		if (!inst || inst != READ_ONCE(b->active_session) ||
-		    READ_ONCE(b->session_expected) != HFI_MSG_SESSION_STOP ||
-		    reply[2] != inst->session_id || completion_done(&inst->completion))
-			return -EPROTO;
-		if (reply[3])
-			return -EREMOTEIO;
-		b->session_stops++;
-		complete(&inst->completion);
-		return 0;
-	} else if (b->session_mode && reply[1] == HFI_MSG_SESSION_RELEASE_RESOURCES) {
-		struct iris_inst *inst;
+   if (parsed) {
+    sc_capture_session_reject(b, s, reply, parsed);
+    sc_session_fault(b, s, parsed);
+    return 0;
+   }
+   iris_sc_async_wake(s->inst);
+   return 0;
+  }
+ }
+ if (b->session_mode && (reply[1] == HFI_MSG_SYS_SESSION_INIT ||
+                         reply[1] == HFI_MSG_SYS_SESSION_END)) {
+  struct iris_inst *inst;
+  u32 min_size = reply[1] == HFI_MSG_SYS_SESSION_INIT ? 20 : 16;
 
-		if (reply[0] < 16)
-			return -EPROTO;
-		inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : READ_ONCE(b->active_session);
-		WRITE_ONCE(b->session_reply_type, reply[1]);
-		WRITE_ONCE(b->session_reply_id, reply[2]);
-		WRITE_ONCE(b->session_reply_error, reply[3]);
-		if (!inst || inst != READ_ONCE(b->active_session) ||
-		    READ_ONCE(b->session_expected) != HFI_MSG_SESSION_RELEASE_RESOURCES ||
-		    reply[2] != inst->session_id || completion_done(&inst->completion))
-			return -EPROTO;
-		if (reply[3])
-			return -EREMOTEIO;
-		b->session_releases++;
-		complete(&inst->completion);
-		return 0;
-	} else if (b->session_mode && reply[1] == HFI_MSG_SESSION_FILL_BUFFER) {
-		if (!c->sc8180x_fill_buffers)
-			return -EPROTO;
-		if (reply[0] < 16)
-			return -EPROTO;
-		WRITE_ONCE(b->session_fill_dones, b->session_fill_dones + 1);
-		sc_cache_fbd(b, reply);
-		if (c->sc8180x_fill_pool)
-			return sc_check_pool_fbd(b, reply);
-		dev_info(c->dev,
-			 "SC8180X session FILL_BUFFER_DONE size=%u sid=%#x dones=%u\n",
-			 reply[0], reply[0] >= 12 ? reply[2] : 0, b->session_fill_dones);
-		return 0;
-	} else if (b->session_mode && reply[1] == HFI_MSG_EVENT_NOTIFY) {
-		u32 event_id, data1, data2, ext;
+  if (reply[0] < min_size || !s)
+   return -EPROTO;
+  inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : s->inst;
+  WRITE_ONCE(b->session_reply_type, reply[1]);
+  WRITE_ONCE(b->session_reply_id, reply[2]);
+  WRITE_ONCE(b->session_reply_error, reply[3]);
+  WRITE_ONCE(s->cmd_reply_type, reply[1]);
+  WRITE_ONCE(s->cmd_reply_id, reply[2]);
+  WRITE_ONCE(s->cmd_reply_error, reply[3]);
+  if (!inst || inst != s->inst ||
+      reply[1] != READ_ONCE(s->cmd_expected) ||
+      reply[2] != inst->session_id || completion_done(&inst->completion)) {
+   sc_capture_session_reject(b, s, reply, -EPROTO);
+   sc_session_fault(b, s, -EPROTO);
+   return 0;
+  }
+  if (reply[3]) {
+   sc_capture_session_reject(b, s, reply, -EREMOTEIO);
+   sc_session_fault(b, s, -EREMOTEIO);
+   return 0;
+  }
+  iris_hfi_gen1_process_packet(c, c->response_packet);
+  if (!completion_done(&inst->completion) || inst->state == IRIS_INST_ERROR) {
+   sc_capture_session_reject(b, s, reply, -EPROTO);
+   sc_session_fault(b, s, -EPROTO);
+   return 0;
+  }
+  if (reply[1] == HFI_MSG_SYS_SESSION_INIT)
+   b->session_opens++;
+  else
+   b->session_ends++;
+  complete(&s->cmd_done);
+  return 0;
+ } else if (b->session_mode && reply[1] == HFI_MSG_SESSION_PROPERTY_INFO) {
+  struct iris_inst *inst;
+  u32 output = 0, output2 = 0, persist = 0, scratch = 0, scratch1 = 0;
+  u32 min_output = 0, min_output2 = 0;
 
-		if (reply[0] < 24)
-			return -EPROTO;
-		event_id = reply[3];
-		data1 = reply[4];
-		data2 = reply[5];
-		ext = reply[0] >= 28 ? reply[6] : 0;
-		WRITE_ONCE(b->session_event_id, event_id);
-		WRITE_ONCE(b->session_event_data1, data1);
-		WRITE_ONCE(b->session_event_data2, data2);
-		WRITE_ONCE(b->session_event_ext, ext);
-		b->session_events++;
-		dev_info(c->dev,
-			 "SC8180X session event id=%#x data=%#x,%#x ext=%#x size=%u events=%u\n",
-			 event_id, data1, data2, ext, reply[0], b->session_events);
-		if (!c->sc8180x_event_notify)
-			return -EPROTO;
-		if (event_id == HFI_EVENT_SYS_ERROR)
-			return -EPROTO;
-		if (event_id == HFI_EVENT_SESSION_ERROR) {
-			u32 owner = READ_ONCE(b->session_owner_id);
+  if (reply[0] < 52 || reply[0] > 1044 || (reply[0] / 4 - 5) % 8 ||
+      reply[3] != 1 || reply[4] != 0x202001 || !s)
+   return -EPROTO;
+  inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : s->inst;
+  WRITE_ONCE(b->session_reply_type, reply[1]);
+  WRITE_ONCE(b->session_reply_id, reply[2]);
+  WRITE_ONCE(s->cmd_reply_type, reply[1]);
+  WRITE_ONCE(s->cmd_reply_id, reply[2]);
+  if (!inst || inst != s->inst ||
+      READ_ONCE(s->cmd_expected) != HFI_MSG_SESSION_PROPERTY_INFO ||
+      reply[2] != inst->session_id || completion_done(&inst->completion)) {
+   sc_capture_session_reject(b, s, reply, -EPROTO);
+   sc_session_fault(b, s, -EPROTO);
+   return 0;
+  }
+  {
+   u32 outputs[2], internals[5], counts[2];
+   int parsed = sc_next_parse_requirements(reply, reply[0], &s->format, outputs, internals, counts);
+   if (parsed) {
+    sc_capture_session_reject(b, s, reply, parsed);
+    sc_session_fault(b, s, parsed);
+    return 0;
+   }
+   if (s->format.codec == SC_NEXT_VP9 && s->format.bit_depth == 10 && internals[3]) {
+    u32 padded = ALIGN(internals[3] * 2u, PAGE_SIZE);
+    u32 limit = sc_internal_limit(&s->format, HFI_BUFFER_INTERNAL_SCRATCH_1);
+    if (padded > internals[3] && padded <= limit)
+     internals[3] = padded;
+   }
+   output = outputs[0];
+   output2 = outputs[1];
+   persist = internals[1];
+   scratch = internals[2];
+   scratch1 = internals[3];
+   memcpy(s->req_internal, internals, sizeof(internals));
+   min_output = counts[0];
+   min_output2 = counts[1];
+  }
+  WRITE_ONCE(s->req_output, output);
+  WRITE_ONCE(s->req_output2, output2);
+  WRITE_ONCE(s->req_persist, persist);
+  WRITE_ONCE(s->req_scratch, scratch);
+  WRITE_ONCE(s->req_scratch1, scratch1);
+  WRITE_ONCE(s->req_min_output, min_output);
+  WRITE_ONCE(s->req_min_output2, min_output2);
+  if (s->single_stream_ubwc) {
+   u32 alloc_out = min_t(u32, max(min_output + 4u, 6u), SC_POOL_MAX);
+   if (!min_output || min_output > SC_POOL_MAX || min_output2 || output2) {
+    sc_capture_session_reject(b, s, reply, -EPROTO);
+    sc_session_fault(b, s, -EPROTO);
+    return 0;
+   }
+   WRITE_ONCE(s->req_min_output, alloc_out);
+   min_output = alloc_out;
+  } else if (c->sc8180x_fill_pool && (!min_output || min_output > SC_POOL_MAX ||
+             !min_output2 || min_output2 > SC_POOL_MAX)) {
+   sc_capture_session_reject(b, s, reply, -EPROTO);
+   sc_session_fault(b, s, -EPROTO);
+   return 0;
+  }
+  inst->sc_req_output[0] = output;
+  inst->sc_req_output[1] = output2;
+  memcpy(inst->sc_req_internal, s->req_internal, sizeof(s->req_internal));
+  inst->sc_req_count[0] = min_output;
+  inst->sc_req_count[1] = min_output2;
+  WRITE_ONCE(b->req_output, output);
+  WRITE_ONCE(b->req_output2, output2);
+  WRITE_ONCE(b->req_persist, persist);
+  WRITE_ONCE(b->req_scratch, scratch);
+  WRITE_ONCE(b->req_scratch1, scratch1);
+  WRITE_ONCE(b->req_min_output, min_output);
+  WRITE_ONCE(b->req_min_output2, min_output2);
+  memcpy(c->sc_req_internal, s->req_internal, sizeof(s->req_internal));
+  c->sc_req_output[0] = output;
+  c->sc_req_output[1] = output2;
+  c->sc_req_count[0] = min_output;
+  c->sc_req_count[1] = min_output2;
+  b->session_queries++;
+  complete(&inst->completion);
+  complete(&s->cmd_done);
+  return 0;
+ } else if (b->session_mode && (reply[1] == HFI_MSG_SESSION_LOAD_RESOURCES ||
+                                reply[1] == HFI_MSG_SESSION_START ||
+                                reply[1] == HFI_MSG_SESSION_STOP ||
+                                reply[1] == HFI_MSG_SESSION_FLUSH ||
+                                reply[1] == HFI_MSG_SESSION_RELEASE_BUFFERS ||
+                                reply[1] == HFI_MSG_SESSION_RELEASE_RESOURCES)) {
+  struct iris_inst *inst;
+  u32 min_size = (reply[1] == HFI_MSG_SESSION_FLUSH ||
+                  reply[1] == HFI_MSG_SESSION_RELEASE_BUFFERS) ? 20 : 16;
 
-			if (!owner || reply[2] != owner)
-				return -EPROTO;
-			return data1 == HFI_ERR_SESSION_UNSUPPORTED_PROPERTY ?
-			       -EOPNOTSUPP : -EREMOTEIO;
-		}
-		return 0;
-	} else if (b->session_mode) {
-		/* These test instances have no vb2 context. Reject events and all
-		 * unrelated replies before dispatch can enter streaming callbacks.
-		 */
-		dev_err(c->dev, "SC8180X session unexpected packet type=%#x size=%u w2=%#x w3=%#x w4=%#x\n",
-			reply[1], reply[0], reply[0] >= 12 ? reply[2] : 0,
-			reply[0] >= 16 ? reply[3] : 0, reply[0] >= 20 ? reply[4] : 0);
-		return -EPROTO;
-	} else if (reply[1] != 0x21001) {
-		return -EPROTO;
-	}
-	iris_hfi_gen1_process_packet(c, c->response_packet);
-	return c->state == IRIS_CORE_ERROR ? -EIO : 0;
+  if (reply[0] < min_size || !s)
+   return -EPROTO;
+  inst = b->v4l2_mode ? iris_get_instance(c, reply[2]) : s->inst;
+  WRITE_ONCE(b->session_reply_type, reply[1]);
+  WRITE_ONCE(b->session_reply_id, reply[2]);
+  WRITE_ONCE(b->session_reply_error, reply[3]);
+  WRITE_ONCE(s->cmd_reply_type, reply[1]);
+  WRITE_ONCE(s->cmd_reply_id, reply[2]);
+  WRITE_ONCE(s->cmd_reply_error, reply[3]);
+  if (!inst || inst != s->inst ||
+      READ_ONCE(s->cmd_expected) != reply[1] ||
+      reply[2] != inst->session_id || completion_done(&inst->completion)) {
+   sc_capture_session_reject(b, s, reply, -EPROTO);
+   sc_session_fault(b, s, -EPROTO);
+   return 0;
+  }
+  if (reply[3]) {
+   sc_capture_session_reject(b, s, reply, -EREMOTEIO);
+   sc_session_fault(b, s, -EREMOTEIO);
+   return 0;
+  }
+  if (reply[1] == HFI_MSG_SESSION_LOAD_RESOURCES)
+   b->session_loads++;
+  else if (reply[1] == HFI_MSG_SESSION_START)
+   b->session_starts++;
+  else if (reply[1] == HFI_MSG_SESSION_STOP)
+   b->session_stops++;
+  else if (reply[1] == HFI_MSG_SESSION_RELEASE_RESOURCES)
+   b->session_releases++;
+  complete(&inst->completion);
+  complete(&s->cmd_done);
+  return 0;
+ } else if (b->session_mode && reply[1] == HFI_MSG_SESSION_FILL_BUFFER) {
+  if (!c->sc8180x_fill_buffers || reply[0] < 16 || !s)
+   return -EPROTO;
+  WRITE_ONCE(b->session_fill_dones, b->session_fill_dones + 1);
+  sc_cache_fbd(b, s, reply);
+  if (c->sc8180x_fill_pool) {
+   int fbd_ret = sc_check_pool_fbd(b, s, reply);
+   if (fbd_ret) {
+    sc_capture_session_reject(b, s, reply, fbd_ret);
+    sc_session_fault(b, s, fbd_ret);
+   }
+   return 0;
+  }
+  return 0;
+ } else if (b->session_mode && reply[1] == HFI_MSG_EVENT_NOTIFY) {
+  u32 event_id, data1, data2, ext;
+
+  if (reply[0] < 24)
+   return -EPROTO;
+  event_id = reply[3];
+  data1 = reply[4];
+  data2 = reply[5];
+  ext = reply[0] >= 28 ? reply[6] : 0;
+  WRITE_ONCE(b->session_event_id, event_id);
+  WRITE_ONCE(b->session_event_data1, data1);
+  WRITE_ONCE(b->session_event_data2, data2);
+  WRITE_ONCE(b->session_event_ext, ext);
+  b->session_events++;
+  dev_info(c->dev,
+           "SC8180X session sid=%u event id=%#x data=%#x,%#x ext=%#x size=%u events=%u\n",
+           reply[2], event_id, data1, data2, ext, reply[0], b->session_events);
+  if (!c->sc8180x_event_notify)
+   return -EPROTO;
+  if (event_id == HFI_EVENT_SESSION_ERROR) {
+   int err = data1 == HFI_ERR_SESSION_UNSUPPORTED_PROPERTY ?
+             -EOPNOTSUPP : -EREMOTEIO;
+   if (!s)
+    return -EPROTO;
+   sc_capture_session_reject(b, s, reply, err);
+   sc_session_fault(b, s, err);
+   return 0;
+  }
+  return 0;
+ } else if (b->session_mode) {
+  dev_err(c->dev, "SC8180X session unexpected packet type=%#x size=%u w2=%#x w3=%#x w4=%#x\n",
+          reply[1], reply[0], reply[0] >= 12 ? reply[2] : 0,
+          reply[0] >= 16 ? reply[3] : 0, reply[0] >= 20 ? reply[4] : 0);
+  if (s) {
+   sc_capture_session_reject(b, s, reply, -EPROTO);
+   sc_session_fault(b, s, -EPROTO);
+   return 0;
+  }
+  return -EPROTO;
+ } else if (reply[1] != 0x21001) {
+  return -EPROTO;
+ }
+ iris_hfi_gen1_process_packet(c, c->response_packet);
+ return c->state == IRIS_CORE_ERROR ? -EIO : 0;
 }
 
 /* Preserve the exact packet that failed the existing parser. This wrapper
@@ -1405,14 +1521,14 @@ static irqreturn_t sc_irq_thread(int irq, void *data)
 			WRITE_ONCE(b->irq_status, last_status);
 			WRITE_ONCE(b->irq_clear, last_clear);
 		}
-		for (i = 0; i < 50; i++) {
+		for (i = 0; i < 256; i++) {
 			ret = sc_consume_reply(b);
 			if (ret == -ENODATA)
 				break;
 			if (ret)
 				goto fault;
 		}
-		if (i == 50) {
+		if (i == 256) {
 			ret = -E2BIG;
 			goto fault;
 		}
@@ -1451,17 +1567,21 @@ static irqreturn_t sc_irq_thread(int irq, void *data)
 		goto fault;
 	if (completion_done(&b->core.core_init_done))
 		complete(&b->irq_done);
-	if (b->session_mode && READ_ONCE(b->session_expected) &&
-	    b->packets != before && b->active_session &&
-	    completion_done(&b->active_session->completion))
-		complete(&b->session_done);
 	return IRQ_HANDLED;
 fault:
 	WRITE_ONCE(b->irq_error, ret);
- if(c->sc8180x_reorder){
-  complete(&b->frame_input_done);complete(&b->frame_sequence_done);
-  iris_sc_async_fault(READ_ONCE(b->active_session),ret);
- }
+	{
+		unsigned long sflags;
+		unsigned int si;
+
+		spin_lock_irqsave(&b->sessions_lock, sflags);
+		for (si = 0; si < SC_MAX_SESSIONS; si++) {
+			struct sc8180x_session *as = b->active_sessions[si];
+			if (as)
+				sc_session_fault(b, as, ret);
+		}
+		spin_unlock_irqrestore(&b->sessions_lock, sflags);
+	}
 	if (b->v4l2_mode) {
 		WRITE_ONCE(b->session_failed, true);
 		WRITE_ONCE(b->session_result, ret);
@@ -1506,40 +1626,50 @@ static int sc_irq_arm(struct sc8180x_boot *b)
 	return 0;
 }
 
-static int sc_session_command(struct sc8180x_boot *b, struct iris_inst *inst, bool open)
+static int sc_session_command(struct sc8180x_boot *b, struct sc8180x_session *s,
+			      struct iris_inst *inst, bool open)
 {
 	struct iris_core *c = &b->core;
+	u32 expected = open ? HFI_MSG_SYS_SESSION_INIT : HFI_MSG_SYS_SESSION_END;
 	int ret;
-	if (READ_ONCE(b->irq_error) || c->state != IRIS_CORE_INIT)
-		return -EIO;
-	WRITE_ONCE(b->active_session, inst);
+
+	if (READ_ONCE(b->irq_error) || READ_ONCE(s->failed) || c->state != IRIS_CORE_INIT)
+		return READ_ONCE(b->irq_error) ? READ_ONCE(b->irq_error) :
+		       READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	reinit_completion(&inst->completion);
-	reinit_completion(&b->session_done);
-	WRITE_ONCE(b->session_expected, open ? HFI_MSG_SYS_SESSION_INIT : HFI_MSG_SYS_SESSION_END);
+	reinit_completion(&s->cmd_done);
+	WRITE_ONCE(s->cmd_reply_type, 0);
+	WRITE_ONCE(s->cmd_reply_id, 0);
+	WRITE_ONCE(s->cmd_reply_error, 0);
+	WRITE_ONCE(s->cmd_expected, expected);
 	dev_info(c->dev, "SC8180X session id=%u %s BEGIN; IRQ reply required\n",
 		 inst->session_id, open ? "INIT" : "END");
 	mutex_lock(&c->lock);
 	ret = open ? iris_hfi_gen1_session_open_locked(inst) :
 		     iris_hfi_gen1_session_close_locked(inst);
 	mutex_unlock(&c->lock);
-	if (ret)
+	if (ret) {
+		WRITE_ONCE(s->cmd_expected, 0);
 		return ret;
+	}
 	/* The IRQ dispatcher takes inst->lock. Preserve the caller's lock
 	 * contract while allowing it to complete and drain this reply.
 	 */
 	mutex_unlock(&inst->lock);
-	ret = wait_for_completion_timeout(&b->session_done, msecs_to_jiffies(5000)) ? 0 : -ETIMEDOUT;
+	ret = wait_for_completion_timeout(&s->cmd_done, msecs_to_jiffies(5000)) ? 0 : -ETIMEDOUT;
 	mutex_lock(&inst->lock);
 	if (READ_ONCE(b->irq_error))
 		return READ_ONCE(b->irq_error);
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	if (ret)
 		return ret;
 	if (!completion_done(&inst->completion) || inst->state == IRIS_INST_ERROR ||
-	    READ_ONCE(b->session_reply_type) != READ_ONCE(b->session_expected) ||
-	    READ_ONCE(b->session_reply_id) != inst->session_id ||
-	    READ_ONCE(b->session_reply_error))
+	    READ_ONCE(s->cmd_reply_type) != expected ||
+	    READ_ONCE(s->cmd_reply_id) != inst->session_id ||
+	    READ_ONCE(s->cmd_reply_error))
 		return -EPROTO;
-	WRITE_ONCE(b->session_expected, 0);
+	WRITE_ONCE(s->cmd_expected, 0);
 	ret = iris_inst_change_state(inst, open ? IRIS_INST_INIT : IRIS_INST_DEINIT);
 	if (!ret)
 		inst->hfi_session_opened = open;
@@ -1550,45 +1680,8 @@ static int sc_session_command(struct sc8180x_boot *b, struct iris_inst *inst, bo
 
 static int sc_session_cycles(struct sc8180x_boot *b)
 {
-	struct iris_core *c = &b->core;
-	u32 round;
-	u64 count;
-	int ret;
-	b->irq_quiet = false;
-	for (round = 0; round < ARRAY_SIZE(b->sessions); round++) {
-		struct iris_inst *inst = c->iris_platform_data->get_instance();
-		if (!inst)
-			return -ENOMEM;
-		/* Retain every instance, including uncertain/ended sessions, until
-		 * reboot. IRQ lookup never observes freed or reused session memory.
-		 */
-		b->sessions[round] = inst;
-		inst->core = c;
-		inst->session_id = round + 1;
-		inst->domain = DECODER;
-		inst->codec = V4L2_PIX_FMT_H264;
-		inst->state = IRIS_INST_DEINIT;
-		mutex_init(&inst->lock);
-		mutex_init(&inst->ctx_q_lock);
-		init_completion(&inst->completion);
-		init_completion(&inst->flush_completion);
-		INIT_LIST_HEAD(&inst->list);
-		mutex_lock(&c->lock);
-		list_add_tail(&inst->list, &c->instances);
-		mutex_unlock(&c->lock);
-		mutex_lock(&inst->lock);
-		ret = sc_session_command(b, inst, true);
-		if (!ret)
-			ret = sc_session_command(b, inst, false);
-		mutex_unlock(&inst->lock);
-		if (ret)
-			return ret;
-		b->session_rounds++;
-	}
-	count = READ_ONCE(b->irq_count);
-	msleep(250);
-	b->irq_quiet = count == READ_ONCE(b->irq_count) && !READ_ONCE(b->irq_error);
-	return b->irq_quiet ? 0 : -EAGAIN;
+	(void)b;
+	return -EOPNOTSUPP;
 }
 
 int iris_sc_boot_start(struct sc8180x_boot *b, const u8 *expected_hash, unsigned int stage)
@@ -1722,61 +1815,79 @@ done:
 	return ret;
 }
 
-static int sc_wait_config_queue(struct sc8180x_boot *b)
+static int sc_wait_cmd_consumed(struct sc8180x_boot *b, struct sc8180x_session *s,
+				u32 target_widx)
 {
 	struct iris_hfi_queue_header *qhdr = b->core.command_queue.qhdr;
+	u32 q_size = qhdr->q_size;
 	unsigned int tries;
-	int ret;
 
 	for (tries = 0; tries < 500; tries++) {
-		ret = READ_ONCE(b->irq_error);
+		u32 r, w;
+		int ret = READ_ONCE(b->irq_error);
+
 		if (ret)
 			return ret;
-		if (READ_ONCE(qhdr->read_idx) == READ_ONCE(qhdr->write_idx))
+		if (s && READ_ONCE(s->failed))
+			return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+		r = READ_ONCE(qhdr->read_idx);
+		w = READ_ONCE(qhdr->write_idx);
+		if (r == w ||
+		    ((w + q_size - r) % q_size) <= ((w + q_size - target_widx) % q_size))
 			return 0;
 		msleep(10);
 	}
 	return -ETIMEDOUT;
 }
 
-static int sc_send_vpx_property(struct sc8180x_boot *b, u32 *words, u32 bytes)
+static int sc_send_vpx_property(struct sc8180x_boot *b, struct sc8180x_session *s,
+				u32 *words, u32 bytes)
 {
 	struct iris_core *c = &b->core;
+	u32 target_widx = 0;
 	int ret = READ_ONCE(b->irq_error);
 
 	if (ret)
 		return ret;
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	WRITE_ONCE(s->last_config_port, words[5]);
+	WRITE_ONCE(s->last_config_property, words[4]);
 	WRITE_ONCE(b->last_config_port, words[5]);
 	WRITE_ONCE(b->last_config_property, words[4]);
 	dev_info(c->dev, "SC8180X VPx config sid=%u property=%#x port=%u BEGIN\n",
 		 words[2], words[4], words[5]);
 	mutex_lock(&c->lock);
 	ret = iris_hfi_queue_cmd_write_locked(c, words, bytes);
+	if (!ret)
+		target_widx = READ_ONCE(c->command_queue.qhdr->write_idx);
 	mutex_unlock(&c->lock);
 	if (!ret)
-		ret = sc_wait_config_queue(b);
+		ret = sc_wait_cmd_consumed(b, s, target_widx);
 	if (!ret) {
-		/* SET_PROPERTY has no success reply. Leave time for a delayed
-		 * session error before publishing the next property. */
 		msleep(SC_VPX_PROPERTY_OBSERVE_MS);
 		ret = READ_ONCE(b->irq_error);
+		if (!ret && READ_ONCE(s->failed))
+			ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	}
 	dev_info(c->dev, "SC8180X VPx config sid=%u property=%#x port=%u ret=%d\n",
 		 words[2], words[4], words[5], ret);
 	return ret;
 }
 
-static int sc_sys_set_ubwc_config(struct sc8180x_boot *b, struct iris_inst *inst)
+static int sc_sys_set_ubwc_config(struct sc8180x_boot *b, struct sc8180x_session *s,
+				  struct iris_inst *inst)
 {
 	struct iris_core *c = &b->core;
 	u32 hbb = READ_ONCE(sc_ubwc_hbb);
 	u32 channels = READ_ONCE(sc_ubwc_channels);
 	u32 mal = READ_ONCE(sc_ubwc_mal);
-	u32 override = 0;
+	u32 override = 0, target_widx = 0;
 	u32 pkt[14] = { 56, 0x10005, 1, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	int ret;
 
-	if (!hbb && !channels && !mal && (b->single_stream_ubwc || READ_ONCE(sc_test_ubwc_probe))) {
+	if (!hbb && !channels && !mal &&
+	    (iris_sc_ubwc_output_supported() || READ_ONCE(sc_test_ubwc_probe))) {
 #if IS_ENABLED(CONFIG_QCOM_UBWC_CONFIG)
 		const struct qcom_ubwc_cfg_data *ucfg = qcom_ubwc_config_get_data();
 
@@ -1816,13 +1927,13 @@ static int sc_sys_set_ubwc_config(struct sc8180x_boot *b, struct iris_inst *inst
 	    b->ubwc_cfg_mal == pkt[8] && b->ubwc_cfg_hbb == pkt[9])
 		return 0;
 	pkt[6] = override;
-	mutex_unlock(&inst->lock);
 	mutex_lock(&c->lock);
 	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
+	if (!ret)
+		target_widx = READ_ONCE(c->command_queue.qhdr->write_idx);
 	mutex_unlock(&c->lock);
 	if (!ret)
-		ret = sc_wait_config_queue(b);
-	mutex_lock(&inst->lock);
+		ret = sc_wait_cmd_consumed(b, s, target_widx);
 	if (!ret)
 		ret = READ_ONCE(b->irq_error);
 	if (!ret) {
@@ -1837,7 +1948,8 @@ static int sc_sys_set_ubwc_config(struct sc8180x_boot *b, struct iris_inst *inst
 	return ret;
 }
 
-static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
+static int sc_session_config(struct sc8180x_boot *b, struct sc8180x_session *s,
+			     struct iris_inst *inst)
 {
 	enum { INPUT_SIZE, OUTPUT2_SIZE, DPB_FORMAT, OUTPUT2_FORMAT, OUTPUT2_CONSTRAINTS };
 	struct iris_core *c = &b->core;
@@ -1853,13 +1965,12 @@ static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
 		{60, {60, 0x11001, 0, 1, 0x201002, 3, 2, 128, 8192, 32, 256, 128, 8192, 16, 256}},
 		{28, {28, 0x11001, 0, 1, 0x1003001, 3, 1}},
 		{28, {28, 0x11001, 0, 1, 0x1003001, 2, 0}},
-        {24, {24,0x11001,0,1,HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER,HFI_OUTPUT_ORDER_DECODE}},
+		{24, {24, 0x11001, 0, 1, HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER, HFI_OUTPUT_ORDER_DECODE}},
 	};
-	/* VPx bring-up uses the firmware's normal display order. Keep the
-	 * decode-order request for the existing H.264 and HEVC VA paths. */
-	bool decode_order = sc_codec_uses_decode_order(b->format.codec);
-	bool size_after_split = sc_codec_is_vpx(b->format.codec);
+	bool decode_order = sc_codec_uses_decode_order(s->format.codec);
+	bool size_after_split = sc_codec_is_vpx(s->format.codec);
 	unsigned int i, num_properties = ARRAY_SIZE(pkts) - !decode_order;
+	u32 target_widx = 0;
 	int ret = 0;
 
 	if (!c->sc8180x_session_config)
@@ -1869,12 +1980,12 @@ static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
 		return -EOPNOTSUPP;
 	if (!qhdr)
 		return -EIO;
-	if (b->single_stream_ubwc) {
+	if (s->single_stream_ubwc) {
 		struct {
 			u32 bytes;
 			u32 words[8];
 		} upkts[] = {
-			{32, {32, 0x11001, inst->session_id, 1, 0x1001, 1, b->format.width, b->format.height}},
+			{32, {32, 0x11001, inst->session_id, 1, 0x1001, 1, s->format.width, s->format.height}},
 			{28, {28, 0x11001, inst->session_id, 1, 0x1003, 2, SC_HFI_FORMAT_NV12_UBWC}},
 			{28, {28, 0x11001, inst->session_id, 1, 0x1003001, 2, 1}},
 			{28, {28, 0x11001, inst->session_id, 1, 0x1003001, 3, 0}},
@@ -1884,13 +1995,15 @@ static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
 
 		mutex_unlock(&inst->lock);
 		for (i = 0; i < ucount; i++) {
-			ret = sc_send_vpx_property(b, upkts[i].words, upkts[i].bytes);
+			ret = sc_send_vpx_property(b, s, upkts[i].words, upkts[i].bytes);
 			if (ret)
 				break;
 		}
 		mutex_lock(&inst->lock);
 		if (!ret)
 			ret = READ_ONCE(b->irq_error);
+		if (!ret && READ_ONCE(s->failed))
+			ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 		if (!ret)
 			WRITE_ONCE(b->session_configs, b->session_configs + 1);
 		dev_info(c->dev,
@@ -1898,9 +2011,9 @@ static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
 			 inst->session_id, decode_order ? "decode" : "default", ret, b->session_configs);
 		return ret;
 	}
-	pkts[INPUT_SIZE].words[6] = pkts[OUTPUT2_SIZE].words[6] = b->format.width;
-	pkts[INPUT_SIZE].words[7] = pkts[OUTPUT2_SIZE].words[7] = b->format.height;
-	if (b->format.bit_depth == 10) {
+	pkts[INPUT_SIZE].words[6] = pkts[OUTPUT2_SIZE].words[6] = s->format.width;
+	pkts[INPUT_SIZE].words[7] = pkts[OUTPUT2_SIZE].words[7] = s->format.height;
+	if (s->format.bit_depth == 10) {
 		pkts[DPB_FORMAT].words[6] = SC_HFI_FORMAT_TP10_UBWC;
 		pkts[OUTPUT2_FORMAT].words[6] = SC_HFI_FORMAT_P010;
 		pkts[OUTPUT2_CONSTRAINTS].words[7] = 256;
@@ -1909,19 +2022,16 @@ static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
 	for (i = 0; i < num_properties; i++)
 		pkts[i].words[2] = inst->session_id;
 	mutex_unlock(&inst->lock);
-	if (!decode_order || b->format.bit_depth == 10) {
+	if (!decode_order || s->format.bit_depth == 10) {
 		for (i = 0; i < num_properties; i++) {
 			if (size_after_split && i == OUTPUT2_SIZE)
 				continue;
-			ret = sc_send_vpx_property(b, pkts[i].words, pkts[i].bytes);
+			ret = sc_send_vpx_property(b, s, pkts[i].words, pkts[i].bytes);
 			if (ret)
 				break;
 		}
-		/* The VP9 firmware rejected the early OUTPUT2 FRAME_SIZE.
-		 * Try it after the same split-mode transition used by msm_vidc.
-		 */
 		if (!ret && size_after_split)
-			ret = sc_send_vpx_property(b, pkts[OUTPUT2_SIZE].words,
+			ret = sc_send_vpx_property(b, s, pkts[OUTPUT2_SIZE].words,
 						   pkts[OUTPUT2_SIZE].bytes);
 	} else {
 		mutex_lock(&c->lock);
@@ -1933,13 +2043,17 @@ static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
 			if (ret)
 				break;
 		}
+		if (!ret)
+			target_widx = READ_ONCE(qhdr->write_idx);
 		mutex_unlock(&c->lock);
 		if (!ret)
-			ret = sc_wait_config_queue(b);
+			ret = sc_wait_cmd_consumed(b, s, target_widx);
 	}
 	mutex_lock(&inst->lock);
 	if (!ret)
 		ret = READ_ONCE(b->irq_error);
+	if (!ret && READ_ONCE(s->failed))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	if (!ret)
 		WRITE_ONCE(b->session_configs, b->session_configs + 1);
 	dev_info(c->dev,
@@ -1948,7 +2062,8 @@ static int sc_session_config(struct sc8180x_boot *b, struct iris_inst *inst)
 	return ret;
 }
 
-static int sc_session_query(struct sc8180x_boot *b, struct iris_inst *inst)
+static int sc_session_query(struct sc8180x_boot *b, struct sc8180x_session *s,
+			    struct iris_inst *inst)
 {
 	struct iris_core *c = &b->core;
 	u32 pkt[] = {20, 0x211009, 0, 1, 0x202001};
@@ -1959,10 +2074,14 @@ static int sc_session_query(struct sc8180x_boot *b, struct iris_inst *inst)
 	ret = READ_ONCE(b->irq_error);
 	if (ret)
 		return ret;
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	pkt[2] = inst->session_id;
 	reinit_completion(&inst->completion);
-	reinit_completion(&b->session_done);
-	WRITE_ONCE(b->session_expected, HFI_MSG_SESSION_PROPERTY_INFO);
+	reinit_completion(&s->cmd_done);
+	WRITE_ONCE(s->cmd_reply_type, 0);
+	WRITE_ONCE(s->cmd_reply_id, 0);
+	WRITE_ONCE(s->cmd_expected, HFI_MSG_SESSION_PROPERTY_INFO);
 	dev_info(c->dev, "SC8180X session id=%u GET BUFFER_REQUIREMENTS BEGIN\n",
 		 inst->session_id);
 	mutex_unlock(&inst->lock);
@@ -1970,22 +2089,24 @@ static int sc_session_query(struct sc8180x_boot *b, struct iris_inst *inst)
 	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
 	mutex_unlock(&c->lock);
 	if (!ret)
-		ret = wait_for_completion_timeout(&b->session_done, msecs_to_jiffies(5000)) ?
+		ret = wait_for_completion_timeout(&s->cmd_done, msecs_to_jiffies(5000)) ?
 		      0 : -ETIMEDOUT;
 	mutex_lock(&inst->lock);
 	if (READ_ONCE(b->irq_error))
 		return READ_ONCE(b->irq_error);
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	if (ret)
 		return ret;
 	if (!completion_done(&inst->completion) ||
-	    READ_ONCE(b->session_reply_type) != HFI_MSG_SESSION_PROPERTY_INFO ||
-	    READ_ONCE(b->session_reply_id) != inst->session_id)
+	    READ_ONCE(s->cmd_reply_type) != HFI_MSG_SESSION_PROPERTY_INFO ||
+	    READ_ONCE(s->cmd_reply_id) != inst->session_id)
 		return -EPROTO;
-	WRITE_ONCE(b->session_expected, 0);
+	WRITE_ONCE(s->cmd_expected, 0);
 	dev_info(c->dev,
 		 "SC8180X session id=%u GET BUFFER_REQUIREMENTS END output=%u output2=%u scratch=%u/%u/%u queries=%u\n",
-		 inst->session_id, b->req_output, b->req_output2,
-		 c->sc_req_internal[2], c->sc_req_internal[3], c->sc_req_internal[4],
+		 inst->session_id, s->req_output, s->req_output2,
+		 s->req_internal[2], s->req_internal[3], s->req_internal[4],
 		 b->session_queries);
 	return 0;
 }
@@ -2054,38 +2175,39 @@ out:
 
 #include "iris_sc8180x_output2_export.h"
 
-static void sc_internal_free(struct sc8180x_boot *b)
+static void sc_session_free_dma(struct sc8180x_boot *b, struct sc8180x_session *s)
 {
 	unsigned int i;
 	/* A consumed command or a failed shutdown does not return DMA ownership. */
-	if (b->dma_owned)
+	if (!s || s->dma_owned)
 		return;
 
-	if (b->frame_input)
-		dma_free_coherent(b->core.dev, SC_FRAME_INPUT_SIZE, b->frame_input, b->frame_input_iova);
-	b->frame_input = NULL;
- kvfree(b->frame_visible);b->frame_visible=NULL;
-	b->frame_input_iova = 0;
-	for (i = 0; i < ARRAY_SIZE(b->internal); i++) {
-		if (b->internal[i].cpu)
-			dma_free_coherent(b->core.dev, b->internal[i].size,
-					  b->internal[i].cpu, b->internal[i].iova);
-		b->internal[i].cpu = NULL;
-		b->internal[i].iova = 0;
-		b->internal[i].size = 0;
-		b->internal[i].type = 0;
+	if (s->frame_input)
+		dma_free_coherent(b->core.dev, SC_FRAME_INPUT_SIZE, s->frame_input, s->frame_input_iova);
+	s->frame_input = NULL;
+	kvfree(s->frame_visible);
+	s->frame_visible = NULL;
+	s->frame_input_iova = 0;
+	for (i = 0; i < ARRAY_SIZE(s->internal); i++) {
+		if (s->internal[i].cpu)
+			dma_free_coherent(b->core.dev, s->internal[i].size,
+					  s->internal[i].cpu, s->internal[i].iova);
+		s->internal[i].cpu = NULL;
+		s->internal[i].iova = 0;
+		s->internal[i].size = 0;
+		s->internal[i].type = 0;
 	}
-	for (i = 0; i < ARRAY_SIZE(b->output); i++) {
-		if (b->output[i].cpu)
-			dma_free_coherent(b->core.dev, b->output[i].size,
-					  b->output[i].cpu, b->output[i].iova);
-		b->output[i].cpu = NULL;
-		b->output[i].iova = 0;
-		b->output[i].size = 0;
-		b->output[i].type = 0;
+	for (i = 0; i < ARRAY_SIZE(s->output); i++) {
+		if (s->output[i].cpu)
+			dma_free_coherent(b->core.dev, s->output[i].size,
+					  s->output[i].cpu, s->output[i].iova);
+		s->output[i].cpu = NULL;
+		s->output[i].iova = 0;
+		s->output[i].size = 0;
+		s->output[i].type = 0;
 	}
-	for (i = 0; i < ARRAY_SIZE(b->pool); i++) {
-		struct sc_pool_buffer *buf = &b->pool[i];
+	for (i = 0; i < ARRAY_SIZE(s->pool); i++) {
+		struct sc_pool_buffer *buf = &s->pool[i];
 
 		if (buf->import) {
 			if (buf->lease_token)
@@ -2108,56 +2230,62 @@ static void sc_internal_free(struct sc8180x_boot *b)
 	}
 }
 
-static int sc_session_internal(struct sc8180x_boot *b, struct iris_inst *inst)
+static int sc_session_internal(struct sc8180x_boot *b, struct sc8180x_session *s,
+			       struct iris_inst *inst)
 {
 	struct iris_core *c = &b->core;
 	struct iris_hfi_queue_header *qhdr = c->command_queue.qhdr;
 	static const u32 types[] = {
 		HFI_BUFFER_INTERNAL_PERSIST,
-        HFI_BUFFER_INTERNAL_PERSIST_1,
+		HFI_BUFFER_INTERNAL_PERSIST_1,
 		HFI_BUFFER_INTERNAL_SCRATCH,
 		HFI_BUFFER_INTERNAL_SCRATCH_1,
-        HFI_BUFFER_INTERNAL_SCRATCH_2,
+		HFI_BUFFER_INTERNAL_SCRATCH_2,
 	};
 	u32 sizes[5];
-	unsigned int i, tries, last=0;
+	u32 target_widx = 0;
+	unsigned int i, last = 0;
 	int ret = 0;
 
 	if (!c->sc8180x_internal_buffers)
 		return 0;
 	if (!qhdr)
 		return -EIO;
- memcpy(sizes,c->sc_req_internal,sizeof(sizes));
- for(i=0;i<ARRAY_SIZE(sizes);i++) {
-  if(sizes[i]>sc_internal_limit(&b->format,types[i]))return -E2BIG;
-  if(sizes[i])last=i;
- }
-	if (b->dma_owned)
+	memcpy(sizes, s->req_internal, sizeof(sizes));
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		if (sizes[i] > sc_internal_limit(&s->format, types[i]))
+			return -E2BIG;
+		if (sizes[i])
+			last = i;
+	}
+	if (s->dma_owned)
 		return -EBUSY;
-	for (i = 0; i < ARRAY_SIZE(b->internal); i++)
-		if (b->internal[i].cpu)
+	for (i = 0; i < ARRAY_SIZE(s->internal); i++)
+		if (s->internal[i].cpu)
 			return -EBUSY;
 	for (i = 0; i < ARRAY_SIZE(types); i++) {
-		if(!sizes[i])continue;
-        b->internal[i].type = types[i];
-		b->internal[i].size = sizes[i];
-		b->internal[i].cpu = dma_alloc_coherent(c->dev, sizes[i],
-							&b->internal[i].iova, GFP_KERNEL);
-		if (!b->internal[i].cpu || b->internal[i].iova > U32_MAX ||
-		    !sc_next_dma_range(lower_32_bits(b->internal[i].iova), sizes[i],
-				      sc_internal_limit(&b->format, types[i]))) {
+		if (!sizes[i])
+			continue;
+		s->internal[i].type = types[i];
+		s->internal[i].size = sizes[i];
+		s->internal[i].cpu = dma_alloc_coherent(c->dev, sizes[i],
+							&s->internal[i].iova, GFP_KERNEL);
+		if (!s->internal[i].cpu || s->internal[i].iova > U32_MAX ||
+		    !sc_next_dma_range(lower_32_bits(s->internal[i].iova), sizes[i],
+				      sc_internal_limit(&s->format, types[i]))) {
 			ret = -ENOMEM;
 			goto out;
 		}
 	}
-	WRITE_ONCE(b->dma_owned, true);
+	WRITE_ONCE(s->dma_owned, true);
 	mutex_unlock(&inst->lock);
 	mutex_lock(&c->lock);
 	for (i = 0; i < ARRAY_SIZE(types); i++) {
-		if(!sizes[i])continue;
+		if (!sizes[i])
+			continue;
 		u32 pkt[9] = {
 			36, 0x11002, inst->session_id, types[i], sizes[i], 0, sizes[i], 1,
-			(u32)b->internal[i].iova
+			(u32)s->internal[i].iova
 		};
 
 		if (i == last)
@@ -2167,522 +2295,188 @@ static int sc_session_internal(struct sc8180x_boot *b, struct iris_inst *inst)
 		if (ret)
 			break;
 	}
+	if (!ret)
+		target_widx = READ_ONCE(qhdr->write_idx);
 	mutex_unlock(&c->lock);
-	if (!ret) {
-		for (tries = 0; tries < 500; tries++) {
-			if (READ_ONCE(qhdr->read_idx) == READ_ONCE(qhdr->write_idx))
-				break;
-			if (READ_ONCE(b->irq_error)) {
-				ret = READ_ONCE(b->irq_error);
-				break;
-			}
-			msleep(10);
-		}
-		if (!ret && READ_ONCE(qhdr->read_idx) != READ_ONCE(qhdr->write_idx))
-			ret = -ETIMEDOUT;
-	}
+	if (!ret)
+		ret = sc_wait_cmd_consumed(b, s, target_widx);
 	mutex_lock(&inst->lock);
 	if (!ret)
 		WRITE_ONCE(b->session_internals, b->session_internals + 1);
 out:
 	if (ret)
-		sc_internal_free(b);
+		sc_session_free_dma(b, s);
 	dev_info(c->dev, "SC8180X session id=%u SET_BUFFERS internal ret=%d internals=%u\n",
 		 inst->session_id, ret, b->session_internals);
 	return ret;
 }
 
-static int sc_session_output(struct sc8180x_boot *b, struct iris_inst *inst)
+static int sc_session_simple_cmd(struct sc8180x_boot *b, struct sc8180x_session *s,
+				 struct iris_inst *inst, u32 cmd_type, u32 expected_reply,
+				 const char *name)
 {
 	struct iris_core *c = &b->core;
-	struct iris_hfi_queue_header *qhdr = c->command_queue.qhdr;
-	static const u32 types[] = { HFI_BUFFER_OUTPUT, HFI_BUFFER_OUTPUT2 };
-	u32 sizes[2];
-	unsigned int i, tries;
-	int ret = 0;
+	u32 pkt[] = {12, cmd_type, inst->session_id};
+	int ret;
 
-	if (!c->sc8180x_output_buffers)
-		return 0;
-	if (!qhdr)
-		return -EIO;
-	sizes[0] = READ_ONCE(b->req_output);
-	sizes[1] = READ_ONCE(b->req_output2);
-	if (!sizes[0] || sizes[0] > SC_NEXT_MAX_ALLOCATION || sizes[1] < sc_format_linear_bytes(&b->format) || sizes[1] > SC_NEXT_MAX_ALLOCATION)
-		return -EPROTO;
-	for (i = 0; i < ARRAY_SIZE(b->output); i++)
-		if (b->output[i].cpu)
-			return -EBUSY;
-	for (i = 0; i < ARRAY_SIZE(types); i++) {
-		b->output[i].type = types[i];
-		b->output[i].size = sizes[i];
-		b->output[i].cpu = dma_alloc_coherent(c->dev, sizes[i],
-						      &b->output[i].iova, GFP_KERNEL);
-		if (!b->output[i].cpu || b->output[i].iova < 0x25800000 ||
-		    b->output[i].iova >= 0xdf000000 || b->output[i].iova > U32_MAX) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-	WRITE_ONCE(b->dma_owned, true);
+	if (READ_ONCE(b->irq_error))
+		return READ_ONCE(b->irq_error);
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	reinit_completion(&inst->completion);
+	reinit_completion(&s->cmd_done);
+	WRITE_ONCE(s->cmd_reply_type, 0);
+	WRITE_ONCE(s->cmd_reply_id, 0);
+	WRITE_ONCE(s->cmd_reply_error, 0);
+	WRITE_ONCE(s->cmd_expected, expected_reply);
+	dev_info(c->dev, "SC8180X session id=%u %s BEGIN\n", inst->session_id, name);
 	mutex_unlock(&inst->lock);
 	mutex_lock(&c->lock);
-	for (i = 0; i < ARRAY_SIZE(types); i++) {
-		u32 pkt[10] = {
-			40, 0x11002, inst->session_id, types[i], sizes[i], 0, sizes[i], 1,
-			(u32)b->output[i].iova, 0
-		};
-
-		if (i + 1 == ARRAY_SIZE(types))
-			ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
-		else
-			ret = iris_hfi_queue_cmd_enqueue_locked(c, pkt, sizeof(pkt));
-		if (ret)
-			break;
-	}
+	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
 	mutex_unlock(&c->lock);
-	if (!ret) {
-		for (tries = 0; tries < 500; tries++) {
-			if (READ_ONCE(qhdr->read_idx) == READ_ONCE(qhdr->write_idx))
-				break;
-			if (READ_ONCE(b->irq_error)) {
-				ret = READ_ONCE(b->irq_error);
-				break;
-			}
-			msleep(10);
-		}
-		if (!ret && READ_ONCE(qhdr->read_idx) != READ_ONCE(qhdr->write_idx))
-			ret = -ETIMEDOUT;
-	}
-	mutex_lock(&inst->lock);
 	if (!ret)
-		WRITE_ONCE(b->session_outputs, b->session_outputs + 1);
-out:
+		ret = wait_for_completion_timeout(&s->cmd_done, msecs_to_jiffies(5000)) ?
+		      0 : -ETIMEDOUT;
+	mutex_lock(&inst->lock);
+	if (READ_ONCE(b->irq_error))
+		return READ_ONCE(b->irq_error);
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	if (ret)
-		sc_internal_free(b);
-	dev_info(c->dev, "SC8180X session id=%u SET_BUFFERS output ret=%d outputs=%u\n",
-		 inst->session_id, ret, b->session_outputs);
+		return ret;
+	if (!completion_done(&inst->completion) ||
+	    READ_ONCE(s->cmd_reply_type) != expected_reply ||
+	    READ_ONCE(s->cmd_reply_id) != inst->session_id ||
+	    READ_ONCE(s->cmd_reply_error))
+		return -EPROTO;
+	WRITE_ONCE(s->cmd_expected, 0);
+	dev_info(c->dev, "SC8180X session id=%u %s END\n", inst->session_id, name);
+	return 0;
+}
+
+static int sc_session_load(struct sc8180x_boot *b, struct sc8180x_session *s,
+			   struct iris_inst *inst)
+{
+	if (!b->core.sc8180x_load_resources)
+		return 0;
+	return sc_session_simple_cmd(b, s, inst, 0x211001, HFI_MSG_SESSION_LOAD_RESOURCES,
+				     "LOAD_RESOURCES");
+}
+
+static int sc_session_start(struct sc8180x_boot *b, struct sc8180x_session *s,
+			    struct iris_inst *inst)
+{
+	if (!b->core.sc8180x_session_start)
+		return 0;
+	return sc_session_simple_cmd(b, s, inst, 0x211002, HFI_MSG_SESSION_START, "START");
+}
+
+static int sc_session_stop(struct sc8180x_boot *b, struct sc8180x_session *s,
+			   struct iris_inst *inst)
+{
+	if (!b->core.sc8180x_session_stop)
+		return 0;
+	return sc_session_simple_cmd(b, s, inst, 0x211003, HFI_MSG_SESSION_STOP, "STOP");
+}
+
+static int sc_session_release(struct sc8180x_boot *b, struct sc8180x_session *s,
+			      struct iris_inst *inst)
+{
+	if (!b->core.sc8180x_release_resources)
+		return 0;
+	return sc_session_simple_cmd(b, s, inst, 0x21100c, HFI_MSG_SESSION_RELEASE_RESOURCES,
+				     "RELEASE_RESOURCES");
+}
+
+static int sc_session_frame_preload(struct sc8180x_boot *b, struct sc8180x_session *s,
+				    struct iris_inst *inst)
+{
+	struct iris_core *c = &b->core;
+	struct iris_hfi_queue_header *q = c->command_queue.qhdr;
+	u32 packets[SC_FRAME_PRELOAD_WORDS], at, bytes, target_widx = 0;
+	int ret = 0;
+
+	if (!c->sc8180x_decode_test)
+		return 0;
+	BUILD_BUG_ON(sizeof(diag_h264_color) != SC_FRAME_CODED_SIZE);
+	if (!q || s->dma_owned || s->frame_input || !s->req_min_output ||
+	    s->req_min_output > SC_POOL_MAX ||
+	    (!s->single_stream_ubwc && (!s->req_min_output2 || s->req_min_output2 > SC_POOL_MAX)))
+		return -EPROTO;
+	if (!s->frame_visible)
+		s->frame_visible = kvzalloc(s->format.visible_size, GFP_KERNEL);
+	if (!s->frame_visible)
+		return -ENOMEM;
+	s->frame_input = dma_alloc_coherent(c->dev, SC_FRAME_INPUT_SIZE,
+					    &s->frame_input_iova, GFP_KERNEL);
+	if (!s->frame_input || s->frame_input_iova < 0x25800000 ||
+	    s->frame_input_iova > 0xdf000000 - SC_FRAME_INPUT_SIZE)
+		return -ENOMEM;
+	memset(s->frame_input, 0, SC_FRAME_INPUT_SIZE);
+	s->frame_armed = s->frame_sequence_seen = s->frame_input_seen = s->frame_output_seen = false;
+	s->frame_continued = s->frame_ack_seen = false;
+	s->frame_session_inputs = 0;
+	s->imported_frames = s->handed_off = s->handed_back = s->output2_peak_pending = 0;
+	memset(&s->times, 0, sizeof(s->times));
+	memset(&s->pipe, 0, sizeof(s->pipe));
+	s->pipe_input_token = 0;
+	s->output_generation_highwater = 0;
+	s->eos_armed = s->eos_ebd_seen = s->eos_fbd_seen = false;
+	s->frame_coded_bytes = SC_FRAME_CODED_SIZE;
+	s->frame_picture = 1;
+	s->frame_output_slot = SC_POOL_MAX;
+	reinit_completion(&s->frame_sequence_done);
+	reinit_completion(&s->frame_input_done);
+	reinit_completion(&s->frame_output_done);
+	{
+		u32 total_words = SC_FRAME_PRELOAD_WORDS;
+
+		if (s->single_stream_ubwc) {
+			u32 up[29] = {
+				24, 0x11001, inst->session_id, 1, 0x2002, 1,
+				32, 0x11001, inst->session_id, 1, 0x201001, 1, 4, 4,
+				32, 0x11001, inst->session_id, 1, 0x201001, 2, s->req_min_output, s->req_min_output,
+				28, 0x11001, inst->session_id, 1, 0x20100c, 2, s->req_output,
+			};
+			memcpy(packets, up, sizeof(up));
+			total_words = ARRAY_SIZE(up);
+		} else {
+			sc_frame_preload(packets, inst->session_id);
+			packets[20] = packets[21] = s->req_min_output;
+			packets[28] = packets[29] = s->req_min_output2;
+			packets[36] = s->req_output;
+			packets[43] = s->req_output2;
+		}
+		mutex_unlock(&inst->lock);
+		mutex_lock(&c->lock);
+		for (at = 0; at < total_words; at += bytes / 4) {
+			bytes = packets[at];
+			ret = at + bytes / 4 == total_words ?
+				iris_hfi_queue_cmd_write_locked(c, packets + at, bytes) :
+				iris_hfi_queue_cmd_enqueue_locked(c, packets + at, bytes);
+			if (ret)
+				break;
+		}
+		if (!ret)
+			target_widx = READ_ONCE(q->write_idx);
+		mutex_unlock(&c->lock);
+	}
+	if (!ret)
+		ret = sc_wait_cmd_consumed(b, s, target_widx);
+	mutex_lock(&inst->lock);
+	if (READ_ONCE(b->irq_error))
+		ret = READ_ONCE(b->irq_error);
+	if (!ret && READ_ONCE(s->failed))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	if (!ret)
+		WRITE_ONCE(b->frame_preloads, b->frame_preloads + 1);
 	return ret;
 }
 
-static int sc_session_load(struct sc8180x_boot *b, struct iris_inst *inst)
-{
-	struct iris_core *c = &b->core;
-	u32 pkt[] = {12, 0x211001, 0};
-	int ret;
-
-	if (!c->sc8180x_load_resources)
-		return 0;
-	pkt[2] = inst->session_id;
-	reinit_completion(&inst->completion);
-	reinit_completion(&b->session_done);
-	WRITE_ONCE(b->session_expected, HFI_MSG_SESSION_LOAD_RESOURCES);
-	dev_info(c->dev, "SC8180X session id=%u LOAD_RESOURCES BEGIN\n", inst->session_id);
-	mutex_unlock(&inst->lock);
-	mutex_lock(&c->lock);
-	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
-	mutex_unlock(&c->lock);
-	if (!ret)
-		ret = wait_for_completion_timeout(&b->session_done, msecs_to_jiffies(5000)) ?
-		      0 : -ETIMEDOUT;
-	mutex_lock(&inst->lock);
-	if (READ_ONCE(b->irq_error))
-		return READ_ONCE(b->irq_error);
-	if (ret)
-		return ret;
-	if (!completion_done(&inst->completion) ||
-	    READ_ONCE(b->session_reply_type) != HFI_MSG_SESSION_LOAD_RESOURCES ||
-	    READ_ONCE(b->session_reply_id) != inst->session_id ||
-	    READ_ONCE(b->session_reply_error))
-		return -EPROTO;
-	WRITE_ONCE(b->session_expected, 0);
-	dev_info(c->dev, "SC8180X session id=%u LOAD_RESOURCES END loads=%u\n",
-		 inst->session_id, b->session_loads);
-	return 0;
-}
-
-static int sc_session_start(struct sc8180x_boot *b, struct iris_inst *inst)
-{
-	struct iris_core *c = &b->core;
-	u32 pkt[] = {12, 0x211002, 0};
-	int ret;
-
-	if (!c->sc8180x_session_start)
-		return 0;
-	pkt[2] = inst->session_id;
-	reinit_completion(&inst->completion);
-	reinit_completion(&b->session_done);
-	WRITE_ONCE(b->session_expected, HFI_MSG_SESSION_START);
-	dev_info(c->dev, "SC8180X session id=%u START BEGIN\n", inst->session_id);
-	mutex_unlock(&inst->lock);
-	mutex_lock(&c->lock);
-	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
-	mutex_unlock(&c->lock);
-	if (!ret)
-		ret = wait_for_completion_timeout(&b->session_done, msecs_to_jiffies(5000)) ?
-		      0 : -ETIMEDOUT;
-	mutex_lock(&inst->lock);
-	if (READ_ONCE(b->irq_error))
-		return READ_ONCE(b->irq_error);
-	if (ret)
-		return ret;
-	if (!completion_done(&inst->completion) ||
-	    READ_ONCE(b->session_reply_type) != HFI_MSG_SESSION_START ||
-	    READ_ONCE(b->session_reply_id) != inst->session_id ||
-	    READ_ONCE(b->session_reply_error))
-		return -EPROTO;
-	WRITE_ONCE(b->session_expected, 0);
-	dev_info(c->dev, "SC8180X session id=%u START END starts=%u\n",
-		 inst->session_id, b->session_starts);
-	return 0;
-}
-
-static int sc_session_stop(struct sc8180x_boot *b, struct iris_inst *inst)
-{
-	struct iris_core *c = &b->core;
-	u32 pkt[] = {12, 0x211003, 0};
-	int ret;
-
-	if (!c->sc8180x_session_stop)
-		return 0;
-	pkt[2] = inst->session_id;
-	reinit_completion(&inst->completion);
-	reinit_completion(&b->session_done);
-	WRITE_ONCE(b->session_expected, HFI_MSG_SESSION_STOP);
-	dev_info(c->dev, "SC8180X session id=%u STOP BEGIN\n", inst->session_id);
-	mutex_unlock(&inst->lock);
-	mutex_lock(&c->lock);
-	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
-	mutex_unlock(&c->lock);
-	if (!ret)
-		ret = wait_for_completion_timeout(&b->session_done, msecs_to_jiffies(5000)) ?
-		      0 : -ETIMEDOUT;
-	mutex_lock(&inst->lock);
-	if (READ_ONCE(b->irq_error))
-		return READ_ONCE(b->irq_error);
-	if (ret)
-		return ret;
-	if (!completion_done(&inst->completion) ||
-	    READ_ONCE(b->session_reply_type) != HFI_MSG_SESSION_STOP ||
-	    READ_ONCE(b->session_reply_id) != inst->session_id ||
-	    READ_ONCE(b->session_reply_error))
-		return -EPROTO;
-	WRITE_ONCE(b->session_expected, 0);
-	dev_info(c->dev, "SC8180X session id=%u STOP END stops=%u\n",
-		 inst->session_id, b->session_stops);
-	return 0;
-}
-
-static int sc_session_release(struct sc8180x_boot *b, struct iris_inst *inst)
-{
-	struct iris_core *c = &b->core;
-	u32 pkt[] = {12, 0x21100c, 0};
-	int ret;
-
-	if (!c->sc8180x_release_resources)
-		return 0;
-	pkt[2] = inst->session_id;
-	reinit_completion(&inst->completion);
-	reinit_completion(&b->session_done);
-	WRITE_ONCE(b->session_expected, HFI_MSG_SESSION_RELEASE_RESOURCES);
-	dev_info(c->dev, "SC8180X session id=%u RELEASE_RESOURCES BEGIN\n", inst->session_id);
-	mutex_unlock(&inst->lock);
-	mutex_lock(&c->lock);
-	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
-	mutex_unlock(&c->lock);
-	if (!ret)
-		ret = wait_for_completion_timeout(&b->session_done, msecs_to_jiffies(5000)) ?
-		      0 : -ETIMEDOUT;
-	mutex_lock(&inst->lock);
-	if (READ_ONCE(b->irq_error))
-		return READ_ONCE(b->irq_error);
-	if (ret)
-		return ret;
-	if (!completion_done(&inst->completion) ||
-	    READ_ONCE(b->session_reply_type) != HFI_MSG_SESSION_RELEASE_RESOURCES ||
-	    READ_ONCE(b->session_reply_id) != inst->session_id ||
-	    READ_ONCE(b->session_reply_error))
-		return -EPROTO;
-	WRITE_ONCE(b->session_expected, 0);
-	dev_info(c->dev, "SC8180X session id=%u RELEASE_RESOURCES END releases=%u\n",
-		 inst->session_id, b->session_releases);
-	return 0;
-}
-
-/* Caller holds session_lock and inst->lock, after both EBD/FBD, SHA and the
- * CAPTURE copy. Temporarily quiesce the IRQ before updating its ownership map.
- * No core/instance mutex is held while disable_irq waits for the thread.
- */
-static int sc_session_requeue_output(struct sc8180x_boot *b, struct iris_inst *inst)
-{
- struct iris_core *c = &b->core;
- u32 slot = READ_ONCE(b->frame_output_slot), tag, index;
- u32 packet[11] = {44, 0x211005, inst->session_id, 1, 0, b->req_output2, 0, 0, 0, 0, 0};
- int ret;
- if (!c->sc8180x_recycle_output)
-  return 0;
- if (!b->dma_owned || slot >= b->pool_count[1] || slot >= SC_POOL_MAX ||
-     !b->frame_input_seen || !b->frame_output_seen || !b->frame_inputs ||
-     SC_FRAME_DONE(b) != b->frame_inputs || !b->frame_session_inputs ||
-     b->frame_session_inputs > (c->sc8180x_stream_test ? SC_STREAM_LIMIT(c) : 24u) || b->session_failed)
-  return -EPROTO;
- index = SC_POOL_MAX + slot;
- mutex_unlock(&inst->lock);
- disable_irq(b->irq);
- ret = READ_ONCE(b->irq_error);
- if (!ret)ret = sc_pool_next_tag(b->pool_output_tag[slot],SC_POOL_MODE(c),&tag);
- if (!ret && (!(b->pool_seen[1] & BIT(slot)) || !b->pool[index].cpu ||
-              b->pool[index].size != b->req_output2 ||
-              !sc_pool_output_tag_valid(tag, SC_POOL_MODE(c))))
-  ret = -EPROTO;
- if (!ret) {
-  /* Never roll ownership back on a later publication error: retain DMA. */
-  WRITE_ONCE(b->pool_output_tag[slot], tag);
-  b->pool_seen[1] &= ~BIT(slot);
- }
- enable_irq(b->irq);
- if (!ret) {
-  packet[7] = tag;
-  packet[8] = lower_32_bits(b->pool[index].iova);
-  mutex_lock(&c->lock);
-  ret = iris_hfi_queue_cmd_write_locked(c, packet, sizeof(packet));
-  mutex_unlock(&c->lock);
-  if (!ret) {
-   b->pool_submitted++;
-   b->pool_requeues++;
-   dev_info(c->dev, "SC8180X OUTPUT2 requeue slot=%u tag=%u iova=%#x total=%u reused_frames=%u\n",
-            slot, tag, packet[8], b->pool_requeues, READ_ONCE(b->pool_reused_frames));
-  }
- }
- mutex_lock(&inst->lock);
- if (READ_ONCE(b->irq_error))
-  ret = READ_ONCE(b->irq_error);
- return ret;
-}
-
-static int sc_session_frame_preload(struct sc8180x_boot *b, struct iris_inst *inst)
-{
- struct iris_core *c = &b->core;
- struct iris_hfi_queue_header *q = c->command_queue.qhdr;
- u32 packets[SC_FRAME_PRELOAD_WORDS], at, bytes, tries;
- int ret = 0;
- if (!c->sc8180x_decode_test)
-  return 0;
- BUILD_BUG_ON(sizeof(diag_h264_color) != SC_FRAME_CODED_SIZE);
- if (!q || b->dma_owned || b->frame_input || !b->req_min_output || b->req_min_output > SC_POOL_MAX ||
-     (!b->single_stream_ubwc && (!b->req_min_output2 || b->req_min_output2 > SC_POOL_MAX)))
-  return -EPROTO;
- if (!b->frame_visible)
-  b->frame_visible = kvzalloc(b->format.visible_size, GFP_KERNEL);
- if (!b->frame_visible)
-  return -ENOMEM;
- b->frame_input = dma_alloc_coherent(c->dev, SC_FRAME_INPUT_SIZE, &b->frame_input_iova, GFP_KERNEL);
- if (!b->frame_input || b->frame_input_iova < 0x25800000 ||
-     b->frame_input_iova > 0xdf000000 - SC_FRAME_INPUT_SIZE)
-  return -ENOMEM;
- if (c->sc8180x_v4l2_bridge)
-  memset(b->frame_input, 0, SC_FRAME_INPUT_SIZE);
- else
-  memcpy(b->frame_input, diag_h264_color, sizeof(diag_h264_color));
- b->frame_armed = b->frame_sequence_seen = b->frame_input_seen = b->frame_output_seen = false;
- b->frame_continued = b->frame_ack_seen = false;
- b->frame_session_inputs = 0;
- b->imported_frames = b->handed_off = b->handed_back = b->output2_peak_pending = 0;
- memset(&b->times, 0, sizeof(b->times));
- memset(&b->pipe,0,sizeof(b->pipe));
- b->pipe_input_token=0;b->output_generation_highwater=0;
- b->host_drain_pending = false;
- b->host_drain_input = 0;
- b->eos_armed = b->eos_ebd_seen = b->eos_fbd_seen = false;
- b->frame_coded_bytes = SC_FRAME_CODED_SIZE;
- b->frame_picture = 1;
- b->frame_output_slot = SC_POOL_MAX;
- reinit_completion(&b->frame_sequence_done);
- reinit_completion(&b->frame_input_done);
- reinit_completion(&b->frame_output_done);
- {
-  u32 total_words = SC_FRAME_PRELOAD_WORDS;
-  if (b->single_stream_ubwc) {
-   u32 up[29] = {
-    24, 0x11001, inst->session_id, 1, 0x2002, 1,
-    32, 0x11001, inst->session_id, 1, 0x201001, 1, 4, 4,
-    32, 0x11001, inst->session_id, 1, 0x201001, 2, b->req_min_output, b->req_min_output,
-    28, 0x11001, inst->session_id, 1, 0x20100c, 2, b->req_output,
-   };
-   memcpy(packets, up, sizeof(up));
-   total_words = ARRAY_SIZE(up);
-  } else {
-   sc_frame_preload(packets, inst->session_id);
-   packets[20]=packets[21]=b->req_min_output;
-   packets[28]=packets[29]=b->req_min_output2;
-   packets[36]=b->req_output;packets[43]=b->req_output2;
-  }
-  mutex_unlock(&inst->lock);
-  mutex_lock(&c->lock);
-  for (at = 0; at < total_words; at += bytes / 4) {
-   bytes = packets[at];
-   ret = at + bytes / 4 == total_words ?
-     iris_hfi_queue_cmd_write_locked(c, packets + at, bytes) :
-     iris_hfi_queue_cmd_enqueue_locked(c, packets + at, bytes);
-   if (ret)
-    break;
-  }
- }
- mutex_unlock(&c->lock);
- for (tries = 0; !ret && tries < 500; tries++) {
-  if (READ_ONCE(b->irq_error)) {ret = READ_ONCE(b->irq_error); break;}
-  if (READ_ONCE(q->read_idx) == READ_ONCE(q->write_idx))
-   break;
-  msleep(10);
- }
- if (!ret && READ_ONCE(q->read_idx) != READ_ONCE(q->write_idx))
-  ret = -ETIMEDOUT;
- mutex_lock(&inst->lock);
- if (READ_ONCE(b->irq_error))
-  ret = READ_ONCE(b->irq_error);
- if (!ret)
-  b->frame_preloads++;
- return ret;
-}
-
-static int sc_session_frame(struct sc8180x_boot *b, struct iris_inst *inst)
-{
- struct iris_core *c = &b->core;
- u32 packet[15], resume[3] = {12,0x21100d,inst->session_id};
- bool first = !READ_ONCE(b->frame_armed);
- int ret;
- if (!c->sc8180x_decode_test)
-  return 0;
- if (!b->frame_input || !b->frame_visible || !b->dma_owned ||
-     !b->pool_count[0] || !b->pool_count[1] || b->pool_count[0] > SC_POOL_MAX || b->pool_count[1] > SC_POOL_MAX ||
-     b->frame_inputs != SC_FRAME_DONE(b) ||
-     (!first && (!c->sc8180x_multi_frame ||
-                 b->frame_session_inputs >= (c->sc8180x_stream_test ? SC_STREAM_LIMIT(c) : c->sc8180x_recycle_output ? 24u : 4u) ||
-                 !b->frame_input_seen || !b->frame_output_seen)))
-  return -EPROTO;
- if (!first) {
-  b->frame_input_seen = b->frame_output_seen = false;
-  b->frame_output_slot = SC_POOL_MAX;
-  reinit_completion(&b->frame_input_done);
-  reinit_completion(&b->frame_output_done);
- }
- if (!c->sc8180x_stream_test)
-  b->frame_coded_bytes = sc_frame_coded_bytes(SC_FRAME_MODE(c), b->frame_session_inputs);
- b->frame_picture = c->sc8180x_ip_stream && b->frame_session_inputs ? 2 : 1;
- if (!b->frame_coded_bytes || b->frame_coded_bytes > SC_FRAME_INPUT_SIZE)
-  return -EPROTO;
- sc_frame_empty(packet, inst->session_id, lower_32_bits(b->frame_input_iova));
- packet[10] = b->frame_coded_bytes;
- WRITE_ONCE(b->frame_armed, true);
- mutex_unlock(&inst->lock);
- mutex_lock(&c->lock);
- ret = iris_hfi_queue_cmd_write_locked(c, packet, sizeof(packet));
- mutex_unlock(&c->lock);
- if (!ret) {
-  b->frame_inputs++;
-  b->frame_session_inputs++;
- }
- if (!ret && first)
-  ret = wait_for_completion_timeout(&b->frame_sequence_done, msecs_to_jiffies(5000)) ? 0 : -ETIMEDOUT;
- if (READ_ONCE(b->irq_error))
-  ret = READ_ONCE(b->irq_error);
- if (!ret && !READ_ONCE(b->frame_sequence_seen))
-  ret = -EPROTO;
- if (!ret && first) {
-  /* Identical subsequent IDRs must not change sequence or repeat CONTINUE. */
-  WRITE_ONCE(b->frame_continued, true);
-  mutex_lock(&c->lock);
-  ret = iris_hfi_queue_cmd_write_locked(c, resume, sizeof(resume));
-  mutex_unlock(&c->lock);
-  if (!ret)
-   b->frame_continues++;
- }
- if (!ret)
-  ret = wait_for_completion_timeout(&b->frame_output_done, msecs_to_jiffies(5000)) ? 0 : -ETIMEDOUT;
- if (!ret)
-  ret = wait_for_completion_timeout(&b->frame_input_done, msecs_to_jiffies(5000)) ? 0 : -ETIMEDOUT;
- if (READ_ONCE(b->irq_error))
-  ret = READ_ONCE(b->irq_error);
- if (!ret && (!READ_ONCE(b->frame_input_seen) || !READ_ONCE(b->frame_output_seen)))
-  ret = -EPROTO;
- if (!ret) {
-  sha256(b->frame_visible, b->format.visible_size, b->frame_digest);
-  if (!c->sc8180x_stream_test &&
-      memcmp(b->frame_digest, sc_frame_reference_at(SC_FRAME_MODE(c), b->frame_session_inputs - 1), SHA256_DIGEST_SIZE))
-   ret = -EBADMSG;
-  else {
-   b->frame_completed++;
-   if (!c->sc8180x_stream_test)
-    b->frame_verified++;
-  }
- }
- mutex_lock(&inst->lock);
- b->frame_result = ret;
- dev_info(c->dev, "SC8180X frame id=%u ret=%d inputs=%u ebd=%u outputs=%u completed=%u verified=%u sha256=%*phN\n",
-          inst->session_id, ret, b->frame_inputs, b->frame_ebds, b->frame_outputs,
-          b->frame_completed, b->frame_verified, SHA256_DIGEST_SIZE, b->frame_digest);
- return ret;
-}
-
-/* Input and CAPTURE are host-owned coherent vb2 mappings. Firmware only sees
- * the tested private pools; never retain a vb2 pointer across a failed command.
- */
 int iris_sc_v4l2_decode_buffer(struct iris_inst *inst, const void *input,
-                             unsigned long input_size, void *capture, unsigned long capture_size)
+			       unsigned long input_size, void *capture, unsigned long capture_size)
 {
- struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
- u8 expected[SHA256_DIGEST_SIZE];
- const struct sc_motion_reference *reference;
- int ret = 0;
- mutex_lock(&b->session_lock);
- mutex_lock(&inst->lock);
- b->bridge_jobs++;
- reference = sc_frame_test_reference(SC_FRAME_MODE(inst->core), b->frame_session_inputs);
- if (!inst->core->sc8180x_v4l2_bridge || !iris_sc_boot_ready(inst->core) ||
-     (inst->core->sc8180x_host_drain && b->host_drain_pending) ||
-     b->active_session != inst || !inst->hfi_session_opened || !b->frame_input ||
-     !input || !capture || !input_size || input_size > SC_FRAME_INPUT_SIZE ||
-     (inst->core->sc8180x_stream_test ? b->frame_session_inputs >= SC_STREAM_LIMIT(inst->core) :
-      input_size != sc_frame_coded_bytes(SC_FRAME_MODE(inst->core), b->frame_session_inputs)) ||
-     capture_size < b->format.capture_size) {
-  ret = -EINVAL;
-  goto out;
- }
- /* Validate the private snapshot that firmware will read, so a userspace
-  * change to the queued MMAP buffer cannot race the fixture hash check.
-  */
- memcpy(b->frame_input, input, input_size);
- sha256(b->frame_input, input_size, b->bridge_input_digest);
- if (!inst->core->sc8180x_stream_test) {
-  if (reference)
-   memcpy(expected, reference->input_sha, SHA256_DIGEST_SIZE);
-  else
-   sha256(diag_h264_color, sizeof(diag_h264_color), expected);
-  if (memcmp(b->bridge_input_digest, expected, SHA256_DIGEST_SIZE)) {
-   ret = -EINVAL;
-   goto out;
-  }
- }
- b->bridge_copied++;
- if (inst->core->sc8180x_stream_test)
-  b->frame_coded_bytes = input_size;
- ret = sc_session_frame(b, inst);
- if (!ret) {
-  inst->sc_format=b->format;
-  sc_next_write_nv12(capture, b->frame_visible, &b->format);
-  ret = sc_session_requeue_output(b, inst);
-  if (!ret)
-   b->bridge_completed++;
-  inst->sc_frame_keyframe = b->frame_picture == 1 || b->frame_picture == 8;
- }
-out:
- if (ret) {
-  b->bridge_errors++;
-  WRITE_ONCE(b->session_failed, true);
-  WRITE_ONCE(b->session_result, ret);
- }
- mutex_unlock(&inst->lock);
- mutex_unlock(&b->session_lock);
- return ret;
+	return -EOPNOTSUPP;
 }
 
 /* The firmware is given only one IOVA, even when physical pages are split. */
@@ -2798,8 +2592,6 @@ static bool sc_handoff_layout(const struct sc_decode_format *f, bool export, boo
 		return f->width == 3840 && f->height == 2160 &&
 		       f->codec == SC_NEXT_VP9 && f->bit_depth == 8 &&
 		       f->capture_size == SC_IMPORT_BYTES;
-	if (!sc_format_above_1080p(f))
-		return false;
 	if (f->bit_depth == 10)
 		return f->codec == SC_NEXT_HEVC || f->codec == SC_NEXT_VP9;
 	return f->bit_depth == 8 &&
@@ -2807,22 +2599,24 @@ static bool sc_handoff_layout(const struct sc_decode_format *f, bool export, boo
 		f->codec == SC_NEXT_VP9 || f->codec == SC_NEXT_VP8);
 }
 
-static int sc_session_fill_pool(struct sc8180x_boot *b, struct iris_inst *inst)
+static int sc_session_fill_pool(struct sc8180x_boot *b, struct sc8180x_session *s,
+				struct iris_inst *inst)
 {
 	struct iris_core *c = &b->core;
 	struct iris_hfi_queue_header *qhdr = c->command_queue.qhdr;
-	u32 counts[2] = { b->req_min_output, b->req_min_output2 };
-	u32 sizes[2] = { b->req_output, b->req_output2 };
-	u32 stream, slot, index, sent = 0, total = counts[0] + counts[1], tries;
+	u32 counts[2] = { s->req_min_output, s->req_min_output2 };
+	u32 sizes[2] = { s->req_output, s->req_output2 };
+	u32 stream, slot, index, sent = 0, total = counts[0] + counts[1], target_widx = 0;
 	bool try_cached = sc_cached_output2 && c->sc8180x_reorder &&
-			  b->format.codec == SC_NEXT_VP9 && b->format.bit_depth == 8 &&
-			  sc_format_above_1080p(&b->format);
+			  s->format.codec == SC_NEXT_VP9 && s->format.bit_depth == 8 &&
+			  sc_format_above_1080p(&s->format);
 	bool try_import = inst->sc_import_output2[0] != NULL;
 	bool try_export = inst->sc_output2_export;
-	bool ubwc = b->single_stream_ubwc;
+	bool ubwc = s->single_stream_ubwc;
 	u32 nstreams = ubwc ? 1u : 2u;
 	unsigned int cached = 0;
 	int ret = 0;
+
 	if (ubwc) {
 		counts[1] = 0;
 		sizes[1] = 0;
@@ -2830,30 +2624,30 @@ static int sc_session_fill_pool(struct sc8180x_boot *b, struct iris_inst *inst)
 	}
 	/* Imported VP9 pools have a fixed ioctl layout. Exported pools
 	 * use the firmware count and reserve one slot for drain. */
-	if (try_import && (ubwc || b->format.codec != SC_NEXT_VP9 || counts[1] != SC_IMPORT_COUNT))
+	if (try_import && (ubwc || s->format.codec != SC_NEXT_VP9 || counts[1] != SC_IMPORT_COUNT))
 		return -EOPNOTSUPP;
 	if ((try_import || try_export) &&
 	    ((ubwc ? counts[0] : counts[1]) < 2 ||
-	     !sc_handoff_layout(&b->format, try_export, ubwc) ||
-	     (try_import && sizes[1] != b->format.capture_size)))
+	     !sc_handoff_layout(&s->format, try_export, ubwc) ||
+	     (try_import && sizes[1] != s->format.capture_size)))
 		return -EOPNOTSUPP;
 	if (!sizes[0] || sizes[0] > SC_NEXT_MAX_ALLOCATION ||
-	    (!ubwc && (sizes[1] < sc_format_linear_bytes(&b->format) || sizes[1] > SC_NEXT_MAX_ALLOCATION)))
+	    (!ubwc && (sizes[1] < sc_format_linear_bytes(&s->format) || sizes[1] > SC_NEXT_MAX_ALLOCATION)))
 		return -EPROTO;
 	if (!qhdr || !counts[0] || counts[0] > SC_POOL_MAX ||
 	    (!ubwc && (!counts[1] || counts[1] > SC_POOL_MAX)))
 		return -EPROTO;
-	b->pool_count[0] = b->pool_count[1] = 0;
-	b->pool_seen[0] = b->pool_seen[1] = 0;
-	b->pool_user_mask = 0;
+	s->pool_count[0] = s->pool_count[1] = 0;
+	s->pool_seen[0] = s->pool_seen[1] = 0;
+	s->pool_user_mask = 0;
 	for (stream = 0; stream < nstreams; stream++) {
-		b->pool_count[stream] = counts[stream];
-		b->pool_seen[stream] = 0;
+		s->pool_count[stream] = counts[stream];
+		s->pool_seen[stream] = 0;
 		for (slot = 0; slot < counts[stream]; slot++) {
-			struct sc_pool_buffer *buf = &b->pool[stream * SC_POOL_MAX + slot];
+			struct sc_pool_buffer *buf = &s->pool[stream * SC_POOL_MAX + slot];
 
 			if (stream || ubwc)
-				b->pool_output_tag[slot] = slot;
+				s->pool_output_tag[slot] = slot;
 			if (buf->cpu)
 				return -EBUSY;
 			buf->size = sizes[stream];
@@ -2866,7 +2660,7 @@ static int sc_session_fill_pool(struct sc8180x_boot *b, struct iris_inst *inst)
 				}
 				continue;
 			}
-			if ((stream || ubwc || (READ_ONCE(sc_test_ubwc_probe) && b->format.bit_depth == 8)) &&
+			if ((stream || ubwc || (READ_ONCE(sc_test_ubwc_probe) && s->format.bit_depth == 8)) &&
 			    try_export) {
 				ret = sc_export_output2_alloc(c->dev, buf);
 				if (ret)
@@ -2895,7 +2689,7 @@ static int sc_session_fill_pool(struct sc8180x_boot *b, struct iris_inst *inst)
 	else if (try_cached)
 		dev_info(c->dev, "SC8180X cached OUTPUT2 sid=%u buffers=%u/%u\n",
 			 inst->session_id, cached, counts[1]);
-	WRITE_ONCE(b->dma_owned, true);
+	WRITE_ONCE(s->dma_owned, true);
 	mutex_unlock(&inst->lock);
 	mutex_lock(&c->lock);
 	for (stream = 0; stream < nstreams && !ret; stream++) {
@@ -2903,7 +2697,7 @@ static int sc_session_fill_pool(struct sc8180x_boot *b, struct iris_inst *inst)
 			u32 p[11] = {44, 0x211005, inst->session_id, stream, 0, sizes[stream], 0,
 				      slot + ((stream || ubwc) ? 0 : 32), 0, 0, 0};
 			index = stream * SC_POOL_MAX + slot;
-			p[8] = lower_32_bits(b->pool[index].iova);
+			p[8] = lower_32_bits(s->pool[index].iova);
 			ret = sent + 1 == total ? iris_hfi_queue_cmd_write_locked(c, p, sizeof(p)) :
 				iris_hfi_queue_cmd_enqueue_locked(c, p, sizeof(p));
 			if (ret)
@@ -2912,104 +2706,33 @@ static int sc_session_fill_pool(struct sc8180x_boot *b, struct iris_inst *inst)
 			b->pool_submitted++;
 		}
 	}
+	if (!ret)
+		target_widx = READ_ONCE(qhdr->write_idx);
 	mutex_unlock(&c->lock);
-	if (!ret) {
-		for (tries = 0; tries < 500; tries++) {
-			if (READ_ONCE(qhdr->read_idx) == READ_ONCE(qhdr->write_idx))
-				break;
-			if (READ_ONCE(b->irq_error)) {
-				ret = READ_ONCE(b->irq_error);
-				break;
-			}
-			msleep(10);
-		}
-		if (!ret && READ_ONCE(qhdr->read_idx) != READ_ONCE(qhdr->write_idx))
-			ret = -ETIMEDOUT;
-	}
+	if (!ret)
+		ret = sc_wait_cmd_consumed(b, s, target_widx);
 	mutex_lock(&inst->lock);
 	if (READ_ONCE(b->irq_error))
 		ret = READ_ONCE(b->irq_error);
+	if (!ret && READ_ONCE(s->failed))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	if (!ret)
-		b->session_fills++;
+		WRITE_ONCE(b->session_fills, b->session_fills + 1);
 	dev_info(c->dev, "SC8180X pool FILL id=%u counts=%u/%u sent=%u ret=%d\n",
 		 inst->session_id, counts[0], counts[1], sent, ret);
 	return ret;
 }
 
-static int sc_session_fill(struct sc8180x_boot *b, struct iris_inst *inst)
+static int sc_session_fill(struct sc8180x_boot *b, struct sc8180x_session *s,
+			   struct iris_inst *inst)
 {
 	struct iris_core *c = &b->core;
-	struct iris_hfi_queue_header *qhdr = c->command_queue.qhdr;
-	static const u32 types[] = { HFI_BUFFER_OUTPUT, HFI_BUFFER_OUTPUT2 };
-	static const u32 streams[] = { 0, 1 };
-	static const u32 tags[] = { 32, 0 };
-	u32 sizes[2];
-	unsigned int i, tries;
-	int ret = 0;
 
 	if (!c->sc8180x_fill_buffers)
 		return 0;
 	if (c->sc8180x_fill_pool)
-		return sc_session_fill_pool(b, inst);
-	if (!qhdr)
-		return -EIO;
-	sizes[0] = READ_ONCE(b->req_output);
-	sizes[1] = READ_ONCE(b->req_output2);
-	if (!sizes[0] || sizes[0] > SC_NEXT_MAX_ALLOCATION || sizes[1] < sc_format_linear_bytes(&b->format) || sizes[1] > SC_NEXT_MAX_ALLOCATION)
-		return -EPROTO;
-	for (i = 0; i < ARRAY_SIZE(b->output); i++)
-		if (b->output[i].cpu)
-			return -EBUSY;
-	for (i = 0; i < ARRAY_SIZE(types); i++) {
-		b->output[i].type = types[i];
-		b->output[i].size = sizes[i];
-		b->output[i].cpu = dma_alloc_coherent(c->dev, sizes[i],
-						      &b->output[i].iova, GFP_KERNEL);
-		if (!b->output[i].cpu || b->output[i].iova < 0x25800000 ||
-		    b->output[i].iova >= 0xdf000000 || b->output[i].iova > U32_MAX) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-	WRITE_ONCE(b->dma_owned, true);
-	mutex_unlock(&inst->lock);
-	mutex_lock(&c->lock);
-	for (i = 0; i < ARRAY_SIZE(types); i++) {
-		u32 pkt[11] = {
-			44, 0x211005, inst->session_id, streams[i], 0, sizes[i], 0,
-			tags[i], (u32)b->output[i].iova, 0, 0
-		};
-
-		if (i + 1 == ARRAY_SIZE(types))
-			ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
-		else
-			ret = iris_hfi_queue_cmd_enqueue_locked(c, pkt, sizeof(pkt));
-		if (ret)
-			break;
-	}
-	mutex_unlock(&c->lock);
-	if (!ret) {
-		for (tries = 0; tries < 500; tries++) {
-			if (READ_ONCE(qhdr->read_idx) == READ_ONCE(qhdr->write_idx))
-				break;
-			if (READ_ONCE(b->irq_error)) {
-				ret = READ_ONCE(b->irq_error);
-				break;
-			}
-			msleep(10);
-		}
-		if (!ret && READ_ONCE(qhdr->read_idx) != READ_ONCE(qhdr->write_idx))
-			ret = -ETIMEDOUT;
-	}
-	mutex_lock(&inst->lock);
-	if (!ret)
-		WRITE_ONCE(b->session_fills, b->session_fills + 1);
-out:
-	if (ret)
-		sc_internal_free(b);
-	dev_info(c->dev, "SC8180X session id=%u FILL_BUFFER ret=%d fills=%u dones=%u\n",
-		 inst->session_id, ret, b->session_fills, b->session_fill_dones);
-	return ret;
+		return sc_session_fill_pool(b, s, inst);
+	return -EOPNOTSUPP;
 }
 
 static void sc_set_uhd_bw(struct sc8180x_boot *b, u32 kbps, bool peak)
@@ -3021,12 +2744,16 @@ static void sc_set_uhd_bw(struct sc8180x_boot *b, u32 kbps, bool peak)
 
 	if (sc_test_perf_profile != 4 || (!high && !b->uhd_bw_active))
 		return;
+	if (b->uhd_bw_active == high && b->cur_bw_avg == avg && b->cur_bw_peak == pk)
+		return;
 	ret = icc_set_bw(b->icc[1], avg, pk);
 	if (ret) {
 		dev_warn(b->core.dev, "video-mem vote %u/%u kB/s failed: %d\n", avg, pk, ret);
 		return;
 	}
 	b->uhd_bw_active = high;
+	b->cur_bw_avg = avg;
+	b->cur_bw_peak = pk;
 	dev_info(b->core.dev, "video-mem session vote %u/%u kB/s\n", avg, pk);
 }
 
@@ -3102,6 +2829,7 @@ static void sc_set_idle_opp(struct sc8180x_boot *b, const char *reason)
 
 static void sc_select_session_perf(const struct sc8180x_boot *b,
 				   const struct sc_decode_format *f,
+				   bool single_stream_ubwc,
 				   unsigned long *rate, u32 *corner,
 				   u32 *bw_kbps, bool *bw_peak)
 {
@@ -3119,7 +2847,7 @@ static void sc_select_session_perf(const struct sc8180x_boot *b,
 		if (uhd_kbps && sc_format_above_1080p(f)) {
 			*bw_kbps = uhd_kbps;
 			*bw_peak = true;
-		} else if (b->single_stream_ubwc && uhd_kbps) {
+		} else if (single_stream_ubwc && uhd_kbps) {
 			*bw_kbps = min(uhd_kbps, 1200000u);
 			*bw_peak = true;
 		} else if (READ_ONCE(sc_uhd_vp9_bw) &&
@@ -3172,6 +2900,75 @@ static void sc_select_session_perf(const struct sc8180x_boot *b,
 		*rate = sc_opp_levels[idx].rate;
 		*corner = sc_opp_levels[idx].corner;
 	}
+}
+
+static void sc_recalc_perf(struct sc8180x_boot *b, const char *reason)
+{
+	unsigned long max_rate = 0, target_rate = b->max_rate;
+	u32 max_corner = 0, target_corner = b->max_corner;
+	u64 total_px = 0;
+	u32 total_bw = 0;
+	bool any_peak = false;
+	unsigned int i, active = 0;
+
+	lockdep_assert_held(&b->session_lock);
+	for (i = 0; i < SC_MAX_SESSIONS; i++) {
+		struct sc8180x_session *s = b->active_sessions[i];
+		unsigned long sr;
+		u32 sc, sbw;
+		bool speak;
+		u64 spx;
+
+		if (!s)
+			continue;
+		active++;
+		spx = (u64)s->format.width * s->format.height;
+		if (s->format.bit_depth == 10)
+			spx = (spx * 3ULL) / 2ULL;
+		total_px += spx;
+		sc_select_session_perf(b, &s->format, s->single_stream_ubwc,
+				       &sr, &sc, &sbw, &speak);
+		if (sr > max_rate) {
+			max_rate = sr;
+			max_corner = sc;
+		}
+		if (total_bw <= 8000000u - sbw)
+			total_bw += sbw;
+		else
+			total_bw = 8000000u;
+		any_peak |= speak;
+	}
+	if (!active) {
+		sc_set_uhd_bw(b, 0, false);
+		sc_set_idle_opp(b, reason);
+		return;
+	}
+	if (READ_ONCE(sc_dynamic_freq)) {
+		unsigned int idx;
+
+		if (total_px <= 1280ULL * 736ULL)
+			idx = 0;
+		else if (total_px <= 1920ULL * 1088ULL)
+			idx = 1;
+		else if (total_px <= (1920ULL * 1088ULL * 3ULL) / 2ULL)
+			idx = 2;
+		else if (total_px <= 2560ULL * 1440ULL)
+			idx = 3;
+		else
+			idx = 4;
+		while (idx < ARRAY_SIZE(sc_opp_levels) && !(b->opp_valid_mask & BIT(idx)))
+			idx++;
+		if (idx < ARRAY_SIZE(sc_opp_levels) && sc_opp_levels[idx].rate <= b->max_rate) {
+			target_rate = sc_opp_levels[idx].rate;
+			target_corner = sc_opp_levels[idx].corner;
+		}
+		if (max_rate > target_rate) {
+			target_rate = max_rate;
+			target_corner = max_corner;
+		}
+	}
+	sc_set_vpu_opp(b, target_rate, target_corner, reason);
+	sc_set_uhd_bw(b, total_bw, any_peak);
 }
 
 #define SC_DMA_SYNC_WORKERS 4
@@ -3256,89 +3053,203 @@ static void sc_dma_sync_sgtable(struct device *dev, struct sg_table *sgt,
 		wait_for_completion(&slices[i].done);
 }
 
-/* V4L2 owns these instances; only the currently serialized INIT/END reply
- * may enter the Gen1 dispatcher. No generic PM/recovery or automatic END
- * after a failed/uncertain command. Published DMA survives failed shutdown.
+static u64 sc_session_calc_iova(const struct sc8180x_session *s)
+{
+	u64 total = SC_FRAME_INPUT_SIZE;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(s->req_internal); i++)
+		total += s->req_internal[i];
+	total += (u64)s->req_min_output * s->req_output;
+	if (!s->single_stream_ubwc)
+		total += (u64)s->req_min_output2 * s->req_output2;
+	return total;
+}
+
+static void sc_session_unregister_locked(struct sc8180x_boot *b, struct sc8180x_session *s)
+{
+	unsigned long flags;
+	unsigned int i;
+	struct iris_inst *fallback = NULL;
+
+	lockdep_assert_held(&b->session_lock);
+	spin_lock_irqsave(&b->sessions_lock, flags);
+	for (i = 0; i < SC_MAX_SESSIONS; i++) {
+		if (b->active_sessions[i] == s) {
+			b->active_sessions[i] = NULL;
+			if (b->active_session_count)
+				b->active_session_count--;
+		} else if (b->active_sessions[i] && !fallback) {
+			fallback = b->active_sessions[i]->inst;
+		}
+	}
+	WRITE_ONCE(b->active_session, fallback);
+	WRITE_ONCE(b->session_owner_id, fallback ? fallback->session_id : 0);
+	spin_unlock_irqrestore(&b->sessions_lock, flags);
+}
+
+/* V4L2 owns these instances; up to SC_MAX_SESSIONS concurrent firmware sessions
+ * may be active. Each session owns its own mutex, pipe_lock, and DMA pools.
  */
 int iris_sc_v4l2_session_open(struct iris_inst *inst)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s;
+	unsigned long flags;
+	unsigned int slot;
 	int ret = 0;
-	/* Do not wait for another command while holding its IRQ's inst lock. */
+
+	if (!b->v4l2_mode || !iris_sc_boot_ready(inst->core))
+		return -EIO;
+	if (inst->hfi_session_opened)
+		return 0;
+	if (inst->sc_session)
+		return -EBUSY;
+	if (!(b->decode_codecs & inst->sc_format.codec))
+		return -EOPNOTSUPP;
+
 	mutex_unlock(&inst->lock);
-	mutex_lock(&b->session_lock);
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s) {
+		mutex_lock(&inst->lock);
+		return -ENOMEM;
+	}
+	mutex_init(&s->lock);
+	spin_lock_init(&s->pipe_lock);
+	init_completion(&s->cmd_done);
+	init_completion(&s->frame_sequence_done);
+	init_completion(&s->frame_input_done);
+	init_completion(&s->frame_output_done);
+	init_completion(&s->eos_input_done);
+	init_completion(&s->eos_output_done);
+	s->boot = b;
+	s->inst = inst;
+
+	mutex_lock(&s->lock);
 	mutex_lock(&inst->lock);
 	if (!b->v4l2_mode || !iris_sc_boot_ready(inst->core)) {
 		ret = -EIO;
-		goto out;
+		goto err_free;
 	}
-	if (inst->hfi_session_opened)
-		goto out;
-	if (b->active_session && b->active_session != inst) {
+	if (inst->hfi_session_opened) {
+		mutex_unlock(&s->lock);
+		kfree(s);
+		return 0;
+	}
+	if (inst->sc_session) {
 		ret = -EBUSY;
-		goto out;
+		goto err_free;
 	}
-	if (!(b->decode_codecs & inst->sc_format.codec)) {ret=-EOPNOTSUPP;goto out;}
- b->format=inst->sc_format;
- inst->core->sc_format=b->format;
-	b->single_stream_ubwc = inst->sc_ubwc_output && inst->sc_format.bit_depth == 8;
-	b->pool_user_mask = 0;
-	WRITE_ONCE(b->last_config_property, 0);
-	WRITE_ONCE(b->last_config_port, 0);
-	WRITE_ONCE(b->session_owner_id, inst->session_id);
-	{
-		unsigned long target_rate;
-		u32 target_corner, bw_kbps;
-		bool bw_peak;
+	if (!(b->decode_codecs & inst->sc_format.codec)) {
+		ret = -EOPNOTSUPP;
+		goto err_free;
+	}
 
-		sc_select_session_perf(b, &inst->sc_format, &target_rate,
-				       &target_corner, &bw_kbps, &bw_peak);
-		sc_set_vpu_opp(b, target_rate, target_corner, "session-open");
-		sc_set_uhd_bw(b, bw_kbps, bw_peak);
+	s->sid = inst->session_id;
+	s->format = inst->sc_format;
+	s->single_stream_ubwc = inst->sc_ubwc_output && inst->sc_format.bit_depth == 8;
+	inst->sc_hfi_format = s->format;
+
+	mutex_lock(&b->session_lock);
+	spin_lock_irqsave(&b->sessions_lock, flags);
+	for (slot = 0; slot < SC_MAX_SESSIONS; slot++) {
+		if (!b->active_sessions[slot]) {
+			b->active_sessions[slot] = s;
+			b->active_session_count++;
+			break;
+		}
 	}
-	ret = sc_sys_set_ubwc_config(b, inst);
+	if (slot < SC_MAX_SESSIONS) {
+		WRITE_ONCE(b->active_session, inst);
+		WRITE_ONCE(b->session_owner_id, inst->session_id);
+		b->format = s->format;
+		inst->core->sc_format = s->format;
+		b->single_stream_ubwc = s->single_stream_ubwc;
+	}
+	spin_unlock_irqrestore(&b->sessions_lock, flags);
+	if (slot >= SC_MAX_SESSIONS) {
+		mutex_unlock(&b->session_lock);
+		ret = -EBUSY;
+		goto err_free;
+	}
+	WRITE_ONCE(inst->sc_session, s);
+	sc_recalc_perf(b, "session-open");
+	mutex_unlock(&b->session_lock);
+
+	mutex_unlock(&inst->lock);
+	mutex_lock(&b->session_lock);
+	ret = sc_sys_set_ubwc_config(b, s, inst);
+	mutex_unlock(&b->session_lock);
+	mutex_lock(&inst->lock);
+
 	if (!ret)
-		ret = sc_session_command(b, inst, true);
+		ret = sc_session_command(b, s, inst, true);
 	if (!ret)
-		ret = sc_session_config(b, inst);
+		ret = sc_session_config(b, s, inst);
 	if (!ret)
-		ret = sc_session_query(b, inst);
+		ret = sc_session_query(b, s, inst);
+	if (!ret) {
+		u64 need = sc_session_calc_iova(s);
+
+		mutex_lock(&b->session_lock);
+		if (b->total_iova_bytes + need > SC_TOTAL_IOVA_BUDGET) {
+			ret = -ENOMEM;
+			dev_warn(b->core.dev,
+				 "SC8180X IOVA budget exceeded sid=%u need=%llu used=%llu limit=%llu\n",
+				 inst->session_id, need, b->total_iova_bytes, SC_TOTAL_IOVA_BUDGET);
+		} else {
+			s->iova_bytes = need;
+			b->total_iova_bytes += need;
+		}
+		mutex_unlock(&b->session_lock);
+	}
 	if (!ret)
-		ret = sc_session_frame_preload(b, inst);
+		ret = sc_session_frame_preload(b, s, inst);
 	if (!ret)
-		ret = sc_session_internal(b, inst);
+		ret = sc_session_internal(b, s, inst);
 	if (!ret)
-		ret = sc_session_load(b, inst);
+		ret = sc_session_load(b, s, inst);
 	if (!ret)
-		ret = sc_session_start(b, inst);
+		ret = sc_session_start(b, s, inst);
 	if (!ret)
-		ret = sc_session_output(b, inst);
-	if (!ret)
-		ret = sc_session_fill(b, inst);
-	if (!ret && !inst->core->sc8180x_v4l2_bridge)
-		ret = sc_session_frame(b, inst);
+		ret = sc_session_fill(b, s, inst);
+
 	WRITE_ONCE(b->session_result, ret);
 	if (ret) {
-		sc_set_uhd_bw(b, 0, false);
-		sc_set_idle_opp(b, "open-err");
-		WRITE_ONCE(b->session_failed, true);
+		if (!inst->hfi_session_opened && !s->dma_owned) {
+			mutex_lock(&b->session_lock);
+			sc_session_unregister_locked(b, s);
+			b->total_iova_bytes -= min(b->total_iova_bytes, s->iova_bytes);
+			s->iova_bytes = 0;
+			sc_recalc_perf(b, "open-err");
+			mutex_unlock(&b->session_lock);
+			sc_session_free_dma(b, s);
+			WRITE_ONCE(inst->sc_session, NULL);
+			goto err_free;
+		}
+		sc_session_fault(b, s, ret);
 	}
-out:
-	mutex_unlock(&b->session_lock);
+	mutex_unlock(&s->lock);
+	return ret;
+
+err_free:
+	mutex_unlock(&s->lock);
+	kfree(s);
 	return ret;
 }
 
-static void sc_log_decode_times(struct sc8180x_boot *b, struct iris_inst *inst, int ret)
+static void sc_log_decode_times(struct sc8180x_boot *b, struct sc8180x_session *s,
+				struct iris_inst *inst, int ret)
 {
-	const struct sc_decode_times *t = &b->times;
+	const struct sc_decode_times *t = &s->times;
 
 	dev_info(b->core.dev,
 		 "SC8180X decode timing sid=%u codec=%#x %ux%u ret=%d "
 		 "first_input_ns=%llu input=%u input_ns=%llu input_max_ns=%llu "
 		 "capture=%u copy_ns=%llu copy_max_ns=%llu "
 		 "recycle=%u recycle_ns=%llu recycle_max_ns=%llu\n",
-		 inst->session_id, b->format.codec, b->format.width,
-		 b->format.height, ret, t->first_input.ns, t->input.count,
+		 inst->session_id, s->format.codec, s->format.width,
+		 s->format.height, ret, t->first_input.ns, t->input.count,
 		 t->input.ns, t->input.max_ns, t->copy.count, t->copy.ns,
 		 t->copy.max_ns, t->recycle.count, t->recycle.ns,
 		 t->recycle.max_ns);
@@ -3353,461 +3264,371 @@ static void sc_log_decode_times(struct sc8180x_boot *b, struct iris_inst *inst, 
 int iris_sc_v4l2_session_close(struct iris_inst *inst)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s = inst->sc_session;
 	int ret = 0;
+
+	if (!s || !inst->hfi_session_opened)
+		return 0;
 	mutex_unlock(&inst->lock);
-	down_write(&b->output2_sync_rwsem);
-	mutex_lock(&b->session_lock);
+	down_write(&inst->sc_handoff_rwsem);
+	mutex_lock(&s->lock);
 	mutex_lock(&inst->lock);
-	if (!inst->hfi_session_opened)
+	if (inst->sc_session != s || !inst->hfi_session_opened)
 		goto out;
 	/* File release after failed setup must retain the first failure. */
-	if (READ_ONCE(b->session_failed)) {
-		ret = READ_ONCE(b->session_result);
+	if (READ_ONCE(s->failed) || READ_ONCE(b->irq_error)) {
+		ret = READ_ONCE(s->result);
 		if (!ret)
-			ret = -EIO;
-		if (sc_decode_timing && b->active_session == inst)
-			sc_log_decode_times(b, inst, ret);
+			ret = READ_ONCE(b->irq_error) ? READ_ONCE(b->irq_error) : -EIO;
+		if (sc_decode_timing)
+			sc_log_decode_times(b, s, inst, ret);
 		goto out;
 	}
-	if (!iris_sc_boot_ready(inst->core) || b->active_session != inst) {
+	if (!iris_sc_boot_ready(inst->core)) {
 		ret = -EIO;
 	} else {
-		ret = sc_session_stop(b, inst);
+		ret = sc_session_stop(b, s, inst);
 		if (!ret)
-			ret = sc_session_release(b, inst);
+			ret = sc_session_release(b, s, inst);
 		if (!ret)
-			ret = sc_session_command(b, inst, false);
+			ret = sc_session_command(b, s, inst, false);
 		if (!ret) {
+			u32 exp0 = s->pool_count[0] ? BIT(s->pool_count[0]) - 1 : 0;
+			u32 exp1 = s->pool_count[1] ? BIT(s->pool_count[1]) - 1 : 0;
+
 			/* END is the ownership boundary, independent of pool audit success. */
-			b->dma_release_ready = true;
+			s->dma_release_ready = true;
 			if (inst->core->sc8180x_fill_pool &&
-			    (b->pool_seen[0] != BIT(b->pool_count[0]) - 1 ||
-			     b->pool_seen[1] != BIT(b->pool_count[1]) - 1)) {
+			    (s->pool_seen[0] != exp0 || s->pool_seen[1] != exp1)) {
 				ret = -EPROTO;
 			} else {
-				b->session_rounds++;
+				WRITE_ONCE(b->session_rounds, b->session_rounds + 1);
 				if (inst->core->sc8180x_fill_pool)
-					b->pool_cycles++;
+					WRITE_ONCE(b->pool_cycles, b->pool_cycles + 1);
 			}
 		}
-		if (b->format.codec == SC_NEXT_VP9 && b->format.width == 3840 &&
-		    b->format.height == 2160)
+		if (s->format.codec == SC_NEXT_VP9 && s->format.width == 3840 &&
+		    s->format.height == 2160)
 			dev_info(b->core.dev, "4K VP9 paired copies=%u before_ebd=%u\n",
-				 b->times.paired, b->times.started_before_ebd);
+				 s->times.paired, s->times.started_before_ebd);
 		if (sc_decode_timing)
-			sc_log_decode_times(b, inst, ret);
+			sc_log_decode_times(b, s, inst, ret);
 		if (inst->sc_import_output2[0])
 			dev_info(b->core.dev, "SC8180X imported OUTPUT2 sid=%u frames=%u ret=%d\n",
-				 inst->session_id, b->imported_frames, ret);
+				 inst->session_id, s->imported_frames, ret);
 		if (inst->sc_output2_handoff)
 			dev_info(b->core.dev,
 				 "SC8180X OUTPUT2 handoff sid=%u delivered=%u returned=%u ret=%d\n",
-				 inst->session_id, b->handed_off, b->handed_back, ret);
+				 inst->session_id, s->handed_off, s->handed_back, ret);
 		if (sc_test_output2_backpressure && inst->sc_output2_export) {
-			u32 pcnt = b->pool_count[b->single_stream_ubwc ? 0 : 1];
+			u32 pcnt = s->pool_count[s->single_stream_ubwc ? 0 : 1];
 			dev_info(b->core.dev,
 				 "SC8180X OUTPUT2 backpressure sid=%u peak_pending=%u limit=%u\n",
-				 inst->session_id, b->output2_peak_pending, pcnt ? pcnt - 1 : 0);
+				 inst->session_id, s->output2_peak_pending, pcnt ? pcnt - 1 : 0);
 		}
 	}
 	WRITE_ONCE(b->session_result, ret);
 	if (ret)
-		WRITE_ONCE(b->session_failed, true);
+		sc_session_fault(b, s, ret);
 out:
-	mutex_unlock(&b->session_lock);
-	up_write(&b->output2_sync_rwsem);
+	mutex_unlock(&s->lock);
+	up_write(&inst->sc_handoff_rwsem);
 	return ret;
 }
 
 void iris_sc_v4l2_session_detach(struct iris_inst *inst)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
-	bool owner;
+	struct sc8180x_session *s;
+	bool can_free;
+
 	/* Caller has ended the firmware session or removed a closing instance,
 	 * and released inst->lock. Wait for a handler that already found it.
 	 */
-	down_write(&b->output2_sync_rwsem);
-	mutex_lock(&b->session_lock);
-	owner = b->active_session == inst;
-	if (owner) {
-		sc_set_uhd_bw(b, 0, false);
-		sc_set_idle_opp(b, "idle");
-		WRITE_ONCE(b->active_session, NULL);
-		WRITE_ONCE(b->session_owner_id, 0);
+	down_write(&inst->sc_handoff_rwsem);
+	s = inst->sc_session;
+	if (!s) {
+		up_write(&inst->sc_handoff_rwsem);
+		return;
 	}
+	mutex_lock(&s->lock);
+	mutex_lock(&b->session_lock);
+	sc_session_unregister_locked(b, s);
+	sc_recalc_perf(b, "idle");
+	mutex_unlock(&b->session_lock);
 	if (atomic_read_acquire(&b->state) == 2 && b->irq > 0)
 		synchronize_irq(b->irq);
-	if (owner && b->dma_release_ready) {
-		b->dma_owned = false;
-		sc_internal_free(b);
-		b->dma_release_ready = false;
+	can_free = s->dma_release_ready || !s->dma_owned;
+	if (can_free) {
+		s->dma_owned = false;
+		sc_session_free_dma(b, s);
+		mutex_lock(&b->session_lock);
+		b->total_iova_bytes -= min(b->total_iova_bytes, s->iova_bytes);
+		s->iova_bytes = 0;
+		mutex_unlock(&b->session_lock);
+		s->dma_release_ready = false;
 	}
-	b->session_detaches++;
-	mutex_unlock(&b->session_lock);
-	up_write(&b->output2_sync_rwsem);
-}
-
-/* Resume an existing legacy session after its verified EOS. DPBs stay owned
- * by firmware; only the EOS-returned OUTPUT2 credit is resubmitted.
- */
-static bool sc_host_drain_idle(struct sc8180x_boot *b)
-{
- struct iris_core *c = &b->core;
- /* The strict serial path has already received one complete image and EBD
-  * for every accepted AU. No delayed image or returned firmware credit may
-  * be hidden behind a host LAST. This is not a general reordered drain.
-  */
- return c->sc8180x_host_drain && c->sc8180x_stream_test && c->sc8180x_long_stream &&
-        c->sc8180x_async_drain && c->sc8180x_resume &&
-        !c->sc8180x_zero_alloc_eos && !c->sc8180x_iris1_eos &&
-        b->frame_sequence_seen && b->frame_continued && b->frame_input_seen && b->frame_output_seen &&
-        !b->eos_armed && !b->eos_requests &&
-        b->frame_inputs == SC_FRAME_DONE(b) && b->frame_outputs == b->frame_inputs &&
-        b->frame_ebds == b->frame_inputs && b->bridge_completed == SC_FRAME_DONE(b) &&
-        b->pool_count[0] == 18 && b->pool_count[1] == 18 &&
-        !b->pool_seen[0] && !b->pool_seen[1] && b->pool_submitted >= b->pool_verified &&
-        b->pool_submitted - b->pool_verified == 36;
+	WRITE_ONCE(inst->sc_session, NULL);
+	WRITE_ONCE(b->session_detaches, b->session_detaches + 1);
+	mutex_unlock(&s->lock);
+	up_write(&inst->sc_handoff_rwsem);
+	if (can_free)
+		kfree(s);
 }
 
 int iris_sc_v4l2_resume(struct iris_inst *inst)
 {
- struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
- struct iris_core *c = &b->core;
- u32 slot, index, tag;
- u32 packet[11] = {44, 0x211005, inst->session_id, 1, 0, b->req_output2, 0, 0, 0, 0, 0};
- int ret = -EBUSY;
- mutex_lock(&b->session_lock);
- mutex_lock(&inst->lock);
- if (c->sc8180x_host_drain) {
-  if (!iris_sc_boot_ready(c) || b->active_session != inst || !inst->hfi_session_opened ||
-      b->session_failed || !b->dma_owned || !b->host_drain_pending ||
-      b->frame_session_inputs >= SC_STREAM_LIMIT(c))
-   goto out;
-  ret = READ_ONCE(b->irq_error);
-  if (!ret && (!sc_host_drain_idle(b) || b->host_drain_input != b->frame_session_inputs))
-   ret = -EPROTO;
-  if (ret)
-   goto failed;
-  b->host_drain_pending = false;
-  b->host_resumes++;
-  dev_info(c->dev, "SC8180X host resume complete input=%u resumes=%u; no HFI command or credit publication\n",
-           b->host_drain_input, b->host_resumes);
-  goto out; /* No EOS credit was consumed; publish no command or new tag. */
- }
- if (!c->sc8180x_resume || !iris_sc_boot_ready(c) || b->active_session != inst ||
-     !inst->hfi_session_opened || b->session_failed || !b->dma_owned ||
-     !b->eos_armed || !b->eos_ebd_seen || !b->eos_fbd_seen ||
-     b->eos_completed != b->eos_requests || !b->eos_completed ||
-     b->frame_inputs != SC_FRAME_DONE(b) || b->bridge_completed != SC_FRAME_DONE(b) ||
-     b->frame_session_inputs >= SC_STREAM_LIMIT(c))
-  goto out;
- slot = b->eos_output_slot;
- if (slot >= SC_POOL_MAX || slot >= b->pool_count[1] || b->pool_seen[0] ||
-     b->pool_seen[1] != BIT(slot)) {
-  ret = -EPROTO;
-  goto failed;
- }
- index = SC_POOL_MAX + slot;
- mutex_unlock(&inst->lock);
- disable_irq(b->irq);
- ret = READ_ONCE(b->irq_error);
- if (!ret)ret = sc_pool_next_tag(b->pool_output_tag[slot],SC_POOL_MODE(c),&tag);
- if (!ret && (!b->pool[index].cpu || b->pool[index].size != b->req_output2 ||
-              !sc_pool_output_tag_valid(tag, SC_POOL_MODE(c))))
-  ret = -EPROTO;
- if (!ret) {
-  WRITE_ONCE(b->pool_output_tag[slot], tag);
-  b->pool_seen[1] &= ~BIT(slot);
-  WRITE_ONCE(b->eos_armed, false);
-  b->eos_ebd_seen = b->eos_fbd_seen = false;
-  b->eos_output_slot = SC_POOL_MAX;
- }
- enable_irq(b->irq);
- if (!ret) {
-  packet[7] = tag;
-  packet[8] = lower_32_bits(b->pool[index].iova);
-  mutex_lock(&c->lock);
-  ret = iris_hfi_queue_cmd_write_locked(c, packet, sizeof(packet));
-  mutex_unlock(&c->lock);
-  if (!ret) {
-   b->pool_submitted++;
-   c->sc_resume_refills++;
-  }
- }
- mutex_lock(&inst->lock);
- if (READ_ONCE(b->irq_error))
-  ret = READ_ONCE(b->irq_error);
- if (!ret)
-  goto out;
-failed:
- WRITE_ONCE(b->session_failed, true);
- WRITE_ONCE(b->session_result, ret);
-out:
- dev_info(c->dev, "SC8180X resume ret=%d refills=%u; DPB allocations retained; no CONTINUE/reset\n",
-          ret, c->sc_resume_refills);
- mutex_unlock(&inst->lock);
- mutex_unlock(&b->session_lock);
- return ret;
+	return -EOPNOTSUPP;
 }
 
-/* One bounded drain after all submitted source/capture pairs have returned. */
 int iris_sc_v4l2_drain(struct iris_inst *inst)
 {
- struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
- struct iris_core *c = &b->core;
- u32 packet[15];
- int ret = -EBUSY;
- mutex_lock(&b->session_lock);
- mutex_lock(&inst->lock);
- if (!c->sc8180x_eos_test || !iris_sc_boot_ready(c) || b->active_session != inst ||
-     (c->sc8180x_iris1_eos && !c->sc8180x_zero_alloc_eos) ||
-     !inst->hfi_session_opened || b->session_failed || b->eos_armed || !b->dma_owned ||
-     !b->frame_input || (c->sc8180x_stream_test ?
-      (!b->frame_session_inputs || b->frame_session_inputs > SC_STREAM_LIMIT(c)) : b->frame_session_inputs != 24) ||
-     b->frame_inputs != SC_FRAME_DONE(b) || b->bridge_completed != SC_FRAME_DONE(b) ||
-     !b->frame_input_seen || !b->frame_output_seen)
-  goto out;
- if (c->sc8180x_host_drain) {
-  if (b->host_drain_pending || b->host_drain_input >= b->frame_session_inputs)
-   goto out;
-  ret = READ_ONCE(b->irq_error);
-  if (!ret && !sc_host_drain_idle(b))
-   ret = -EPROTO;
-  if (ret) {
-   WRITE_ONCE(b->session_failed, true);
-   WRITE_ONCE(b->session_result, ret);
-   goto out;
-  }
-  b->host_drain_input = b->frame_session_inputs;
-  b->host_drain_pending = true;
-  b->host_drains++;
-  dev_info(c->dev, "SC8180X host drain complete input=%u images=%u; no firmware EOS or credit consumed\n",
-           b->host_drain_input, b->frame_outputs);
-  goto out;
- }
- reinit_completion(&b->eos_input_done);
- reinit_completion(&b->eos_output_done);
- b->eos_ebd_seen = b->eos_fbd_seen = false;
- WRITE_ONCE(b->eos_armed, true);
- sc_frame_eos(packet, inst->session_id, lower_32_bits(b->frame_input_iova));
- /* Stage89 tests alloc_len=0; Stage90 also uses Iris1's exact marker. */
- packet[9] = SC_FRAME_EOS_ALLOC(c);
- packet[12] = SC_FRAME_EOS_ADDR(c, lower_32_bits(b->frame_input_iova));
- dev_info(c->dev, "SC8180X EOS request flags=%#x alloc_len=%u filled_len=%u addr=%#x\n",
-          packet[5], packet[9], packet[10], packet[12]);
- mutex_unlock(&inst->lock);
- mutex_lock(&c->lock);
- ret = iris_hfi_queue_cmd_write_locked(c, packet, sizeof(packet));
- mutex_unlock(&c->lock);
- if (!ret) {
-  b->eos_requests++;
-  ret = wait_for_completion_timeout(&b->eos_input_done, msecs_to_jiffies(5000)) ? 0 : -ETIMEDOUT;
- }
- if (!ret)
-  ret = wait_for_completion_timeout(&b->eos_output_done, msecs_to_jiffies(5000)) ? 0 : -ETIMEDOUT;
- if (READ_ONCE(b->irq_error))
-  ret = READ_ONCE(b->irq_error);
- if (!ret && (!READ_ONCE(b->eos_ebd_seen) || !READ_ONCE(b->eos_fbd_seen)))
-  ret = -EPROTO;
- mutex_lock(&inst->lock);
- if (!ret)
-  b->eos_completed++;
-out:
- if (ret && b->eos_armed) {
-  WRITE_ONCE(b->session_failed, true);
-  WRITE_ONCE(b->session_result, ret);
- }
- if (c->sc8180x_host_drain)
-  dev_info(c->dev, "SC8180X host drain ret=%d count=%u pending=%u; firmware EOS disabled\n",
-           ret, b->host_drains, b->host_drain_pending);
- else
-  dev_info(c->dev, "SC8180X EOS ret=%d requests=%u ebd=%u fbd=%u completed=%u; DMA retained until END\n",
-          ret, b->eos_requests, b->eos_ebds, b->eos_fbds, b->eos_completed);
- mutex_unlock(&inst->lock);
- mutex_unlock(&b->session_lock);
- return ret;
+	return -EOPNOTSUPP;
 }
 
 /* Async ownership is split: one reusable ETB allocation waits only for EBD;
  * each returned OUTPUT2 remains host-owned until CAPTURE copies it and FILL
  * publishes a new generation. IRQ callbacks never touch a vb2 pointer.
  */
-void iris_sc_async_fault(struct iris_inst *inst,int error)
+void iris_sc_async_fault(struct iris_inst *inst, int error)
 {
- struct sc8180x_boot *b;
- unsigned long flags;
- if(!inst || !inst->core->sc8180x_reorder || error>=0)return;
- b=container_of(inst->core,struct sc8180x_boot,core);
- spin_lock_irqsave(&b->pipe_lock,flags);
- if(!b->pipe.error)b->pipe.error=error;
- error=b->pipe.error;
- spin_unlock_irqrestore(&b->pipe_lock,flags);
- WRITE_ONCE(b->session_result,error);WRITE_ONCE(b->session_failed,true);
- iris_sc_async_wake(inst);
+	struct sc8180x_boot *b;
+	struct sc8180x_session *s;
+
+	if (!inst || !inst->core->sc8180x_reorder || error >= 0)
+		return;
+	b = container_of(inst->core, struct sc8180x_boot, core);
+	s = READ_ONCE(inst->sc_session);
+	if (s)
+		sc_session_fault(b, s, error);
+	else
+		iris_sc_async_wake(inst);
 }
 
-void iris_sc_async_progress(struct iris_inst *inst,struct sc_async_progress *out)
+void iris_sc_async_progress(struct iris_inst *inst, struct sc_async_progress *out)
 {
- struct sc8180x_boot *b=container_of(inst->core,struct sc8180x_boot,core);
- unsigned long flags;
- spin_lock_irqsave(&b->pipe_lock,flags);
- out->submitted=b->pipe.submitted;out->acked=b->pipe.acked;
- out->received=b->pipe.received;out->delivered=b->pipe.delivered;
- out->active=b->pipe.active;out->queued=b->pipe.queued;
- out->eos_sent=b->pipe.eos_sent;out->last_ready=sc_pipe_last_ready(&b->pipe);
- out->eos_replied=b->pipe.eos_ack && b->pipe.eos_marker;
- if (b->single_stream_ubwc) {
-  u32 pcnt = READ_ONCE(b->pool_count[0]);
-  u32 held = hweight32(READ_ONCE(b->pool_seen[0]));
-  u32 user_held = hweight32(READ_ONCE(b->pool_user_mask));
-  u32 in_fw = pcnt > held ? pcnt - held : 0;
-  u32 inflight = (u32)(b->pipe.submitted - b->pipe.received);
-  out->output2_input_paused = sc_test_output2_backpressure &&
-      user_held > 0 && in_fw <= inflight + 1;
- } else {
-  out->output2_input_paused = sc_test_output2_backpressure &&
-      READ_ONCE(inst->sc_output2_export) &&
-      !sc_pipe_output2_has_room(&b->pipe, READ_ONCE(b->handed_back), READ_ONCE(b->pool_count[1]));
- }
- /* The sole submitter owns one input DMA buffer. Only pair a completed
-  * output with a new input when the previous input is acknowledged and
-  * enough firmware slots remain to make progress without this output. */
- out->pair_ready = READ_ONCE(sc_uhd_overlap) && !inst->sc_output2_handoff &&
-     b->format.codec == SC_NEXT_VP9 && b->format.bit_depth == 8 &&
-     b->format.width == 3840 && b->format.height == 2160 &&
-     b->pipe.queued && b->pipe.submitted == b->pipe.acked &&
-     b->pipe.submitted - b->pipe.delivered + 1 < b->pool_count[1];
- out->error=b->pipe.error;
- spin_unlock_irqrestore(&b->pipe_lock,flags);
- out->sequence=READ_ONCE(b->frame_sequence_seen);
- if(READ_ONCE(b->irq_error))out->error=READ_ONCE(b->irq_error);
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	unsigned long flags;
+
+	memset(out, 0, sizeof(*out));
+	if (!s) {
+		out->error = READ_ONCE(b->irq_error);
+		return;
+	}
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	out->submitted = s->pipe.submitted;
+	out->acked = s->pipe.acked;
+	out->received = s->pipe.received;
+	out->delivered = s->pipe.delivered;
+	out->active = s->pipe.active;
+	out->queued = s->pipe.queued;
+	out->eos_sent = s->pipe.eos_sent;
+	out->last_ready = sc_pipe_last_ready(&s->pipe);
+	out->eos_replied = s->pipe.eos_ack && s->pipe.eos_marker;
+	if (s->single_stream_ubwc) {
+		u32 pcnt = READ_ONCE(s->pool_count[0]);
+		u32 held = hweight32(READ_ONCE(s->pool_seen[0]));
+		u32 user_held = hweight32(READ_ONCE(s->pool_user_mask));
+		u32 in_fw = pcnt > held ? pcnt - held : 0;
+		u32 inflight = (u32)(s->pipe.submitted - s->pipe.received);
+
+		out->output2_input_paused = sc_test_output2_backpressure &&
+			user_held > 0 && in_fw <= inflight + 1;
+	} else {
+		out->output2_input_paused = sc_test_output2_backpressure &&
+			READ_ONCE(inst->sc_output2_export) &&
+			!sc_pipe_output2_has_room(&s->pipe, READ_ONCE(s->handed_back),
+						  READ_ONCE(s->pool_count[1]));
+	}
+	/* The sole submitter owns one input DMA buffer. Only pair a completed
+	 * output with a new input when the previous input is acknowledged and
+	 * enough firmware slots remain to make progress without this output. */
+	out->pair_ready = READ_ONCE(sc_uhd_overlap) && !inst->sc_output2_handoff &&
+		!s->drc_pending &&
+		s->format.codec == SC_NEXT_VP9 && s->format.bit_depth == 8 &&
+		s->format.width == 3840 && s->format.height == 2160 &&
+		s->pipe.queued && s->pipe.submitted == s->pipe.acked &&
+		s->pipe.submitted - s->pipe.delivered + 1 < s->pool_count[1];
+	out->drc_pending = s->drc_pending;
+	out->drc_wait_capture = s->drc_wait_capture;
+	out->error = s->pipe.error;
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	out->sequence = READ_ONCE(s->frame_sequence_seen);
+	if (READ_ONCE(b->irq_error))
+		out->error = READ_ONCE(b->irq_error);
 }
 
-static int sc_async_publish_output_locked(struct sc8180x_boot *b, u32 sid,
+static int sc_async_publish_output_locked(struct sc8180x_boot *b, struct sc8180x_session *s,
 					  u32 slot, u32 tag)
 {
- u32 stream = b->single_stream_ubwc ? 0u : 1u;
- u32 index = (stream ? SC_POOL_MAX : 0u) + slot;
- u32 size = stream ? b->req_output2 : b->req_output;
- u32 packet[] = {44, 0x211005, sid, stream, 0, size, 0, tag,
-                 lower_32_bits(b->pool[index].iova), 0, 0};
- int ret = iris_hfi_queue_cmd_write_locked(&b->core, packet, sizeof(packet));
+	u32 stream = s->single_stream_ubwc ? 0u : 1u;
+	u32 index = (stream ? SC_POOL_MAX : 0u) + slot;
+	u32 size = stream ? s->req_output2 : s->req_output;
+	u32 packet[] = {44, 0x211005, s->sid, stream, 0, size, 0, tag,
+			lower_32_bits(s->pool[index].iova), 0, 0};
+	int ret = iris_hfi_queue_cmd_write_locked(&b->core, packet, sizeof(packet));
 
- if (!ret) {
-  b->pool_submitted++;
-  b->pool_requeues++;
- }
- return ret;
+	if (!ret) {
+		b->pool_submitted++;
+		b->pool_requeues++;
+	}
+	return ret;
 }
 
-/* The threaded IRQ owns the returned slot. The visible-frame worker
- * disables the IRQ while changing slot ownership, and both paths hold
- * core.lock when publishing a new FILL_BUFFER.
+/* Both the threaded IRQ and process workers synchronize slot ownership under
+ * s->pipe_lock, and hold core.lock when publishing a new FILL_BUFFER.
  */
-static int sc_async_requeue_hidden(struct sc8180x_boot *b, u32 sid, u32 slot)
+static int sc_async_requeue_hidden(struct sc8180x_boot *b, struct sc8180x_session *s, u32 slot)
 {
- u32 tag;
- int ret = 0;
+	u32 stream = s->single_stream_ubwc ? 0u : 1u;
+	unsigned long flags;
+	u32 tag = 0;
+	bool publish = false;
+	int ret = 0;
 
- mutex_lock(&b->core.lock);
- if (READ_ONCE(b->session_expected) == HFI_MSG_SESSION_STOP) {
-  b->pool_seen[b->single_stream_ubwc ? 0 : 1] |= BIT(slot);
- } else {
-  ret = sc_pool_next_tag(b->pool_output_tag[slot], SC_POOL_MODE(&b->core), &tag);
-  if (!ret) {
-   WRITE_ONCE(b->pool_output_tag[slot], tag);
-   if (tag / 32u > b->output_generation_highwater)
-    b->output_generation_highwater = tag / 32u;
-   ret = sc_async_publish_output_locked(b, sid, slot, tag);
-  }
- }
- mutex_unlock(&b->core.lock);
- return ret;
+	mutex_lock(&b->core.lock);
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	if (READ_ONCE(s->cmd_expected) == HFI_MSG_SESSION_STOP ||
+	    READ_ONCE(s->cmd_expected) == HFI_MSG_SESSION_FLUSH ||
+	    READ_ONCE(s->drc_pending)) {
+		s->pool_seen[stream] |= BIT(slot);
+	} else {
+		ret = sc_pool_next_tag(s->pool_output_tag[slot], SC_POOL_MODE(&b->core), &tag);
+		if (!ret) {
+			WRITE_ONCE(s->pool_output_tag[slot], tag);
+			s->pool_seen[stream] &= ~BIT(slot);
+			if (tag / 32u > s->output_generation_highwater)
+				s->output_generation_highwater = tag / 32u;
+			if (tag / 32u > b->output_generation_highwater)
+				b->output_generation_highwater = tag / 32u;
+			publish = true;
+		}
+	}
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	if (publish)
+		ret = sc_async_publish_output_locked(b, s, slot, tag);
+	mutex_unlock(&b->core.lock);
+	return ret;
 }
 
 #include "iris_sc8180x_async_rx.h"
 
-static int sc_async_read_locked(struct iris_inst *inst,void *capture,u32 bytes,u64 *stamp,u32 *kind);
+static int sc_async_read_locked(struct iris_inst *inst, struct sc8180x_session *s,
+				void *capture, u32 bytes, u64 *stamp, u32 *kind,
+				u32 *frame_w, u32 *frame_h);
 
-int iris_sc_async_submit(struct iris_inst *inst,const void *input,u32 bytes,u64 stamp,
-                         struct sc_async_capture *previous)
+int iris_sc_async_submit(struct iris_inst *inst, const void *input, u32 bytes, u64 stamp,
+			 struct sc_async_capture *previous)
 {
- struct sc8180x_boot *b=container_of(inst->core,struct sc8180x_boot,core);
- struct iris_core *c=&b->core;
- unsigned long flags;
- u32 packet[15],token=0,resume[]={12,0x21100d,inst->session_id};
- u64 start = 0;
- bool first;
- int ret=-EINVAL;
- mutex_lock(&b->session_lock);
- if(!input || !bytes || bytes>SC_FRAME_INPUT_SIZE || b->session_failed ||
-    b->active_session!=inst || !inst->hfi_session_opened || !b->frame_input ||
-    !iris_sc_boot_ready(c))goto out;
- spin_lock_irqsave(&b->pipe_lock,flags);
- ret=sc_pipe_reserve(&b->pipe,stamp,&token);
- spin_unlock_irqrestore(&b->pipe_lock,flags);
- if(ret)goto out;
- if (sc_test_output2_backpressure && inst->sc_output2_export) {
-  /* This worker is the sole submitter. At this point session_lock
-   * excludes RETURN and nobody else increments pipe.submitted. */
-  u32 pending = b->pipe.submitted - b->handed_back;
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct iris_core *c = &b->core;
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	unsigned long flags;
+	u32 packet[15], token = 0, resume[] = {12, 0x21100d, inst->session_id};
+	u64 start = 0;
+	bool first;
+	int ret = -EINVAL;
 
-  if (pending > b->output2_peak_pending)
-   b->output2_peak_pending = pending;
- }
- first=!READ_ONCE(b->frame_armed);
- memcpy(b->frame_input,input,bytes);dma_wmb();
- WRITE_ONCE(b->frame_coded_bytes,bytes);WRITE_ONCE(b->pipe_input_token,token);
- WRITE_ONCE(b->frame_input_seen,false);reinit_completion(&b->frame_input_done);
- sc_frame_empty(packet,inst->session_id,lower_32_bits(b->frame_input_iova));
- packet[4]=token;packet[10]=bytes;packet[11]=token;
- WRITE_ONCE(b->frame_armed,true);
- b->frame_inputs++;b->frame_session_inputs++;b->bridge_jobs++;
- if (sc_decode_timing)
-  start = ktime_get_ns();
- mutex_lock(&c->lock);ret=iris_hfi_queue_cmd_write_locked(c,packet,sizeof(packet));mutex_unlock(&c->lock);
- mutex_unlock(&b->session_lock);
- /* Wait for sequence/EBD without holding session_lock so OUTPUT2 RETURN
-  * cache maintenance and FILL_BUFFER run concurrently with VPU decode.
-  * Teardown cancels sc_async_work before closing the session. */
- if(!ret && first) {
-  ret=wait_for_completion_timeout(&b->frame_sequence_done,msecs_to_jiffies(5000))?0:-ETIMEDOUT;
-  if(!ret && !READ_ONCE(b->frame_sequence_seen))ret=-EPROTO;
-  if(!ret) {
-   WRITE_ONCE(b->frame_continued,true);
-   mutex_lock(&c->lock);ret=iris_hfi_queue_cmd_write_locked(c,resume,sizeof(resume));mutex_unlock(&c->lock);
-   if(!ret) {
-    mutex_lock(&b->session_lock);
-    b->frame_continues++;
-    mutex_unlock(&b->session_lock);
-   }
-  }
- }
- if (!ret && previous) {
-  mutex_lock(&b->session_lock);
-  b->times.paired++;
-  if (!completion_done(&b->frame_input_done))
-   b->times.started_before_ebd++;
-  ret = sc_async_read_locked(inst, previous->data, previous->size,
-                             &previous->stamp, &previous->kind);
-  mutex_unlock(&b->session_lock);
- }
- if(!ret)ret=wait_for_completion_timeout(&b->frame_input_done,msecs_to_jiffies(5000))?0:-ETIMEDOUT;
- mutex_lock(&b->session_lock);
- if(!ret && !READ_ONCE(b->frame_input_seen))ret=-EPROTO;
- if(READ_ONCE(b->irq_error))ret=READ_ONCE(b->irq_error);
- if (sc_decode_timing)
-  sc_timing_add(first ? &b->times.first_input : &b->times.input, start);
- if(!ret){inst->sc_format=b->format;b->bridge_copied++;}
- out:
- mutex_unlock(&b->session_lock);
- if(ret && ret!=-EAGAIN)iris_sc_async_fault(inst,ret);
- return ret;
+	if (!s)
+		return -EIO;
+	mutex_lock(&s->lock);
+	if (!input || !bytes || bytes > SC_FRAME_INPUT_SIZE || READ_ONCE(s->failed) ||
+	    !inst->hfi_session_opened || !s->frame_input || !iris_sc_boot_ready(c))
+		goto out;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	ret = sc_pipe_reserve(&s->pipe, stamp, &token);
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	if (ret)
+		goto out;
+	if (sc_test_output2_backpressure && inst->sc_output2_export) {
+		u32 pending = s->pipe.submitted - READ_ONCE(s->handed_back);
+
+		if (pending > s->output2_peak_pending)
+			s->output2_peak_pending = pending;
+	}
+	first = !READ_ONCE(s->frame_armed);
+	memcpy(s->frame_input, input, bytes);
+	dma_wmb();
+	WRITE_ONCE(s->frame_coded_bytes, bytes);
+	WRITE_ONCE(s->pipe_input_token, token);
+	WRITE_ONCE(s->frame_input_seen, false);
+	reinit_completion(&s->frame_input_done);
+	sc_frame_empty(packet, inst->session_id, lower_32_bits(s->frame_input_iova));
+	packet[4] = token;
+	packet[10] = bytes;
+	packet[11] = token;
+	WRITE_ONCE(s->frame_armed, true);
+	s->frame_inputs++;
+	s->frame_session_inputs++;
+	b->frame_inputs++;
+	b->bridge_jobs++;
+	if (sc_decode_timing)
+		start = ktime_get_ns();
+	mutex_lock(&c->lock);
+	ret = iris_hfi_queue_cmd_write_locked(c, packet, sizeof(packet));
+	mutex_unlock(&c->lock);
+	mutex_unlock(&s->lock);
+	/* Wait for sequence/EBD without holding s->lock so OUTPUT2 RETURN
+	 * cache maintenance and FILL_BUFFER run concurrently with VPU decode.
+	 * Teardown cancels sc_async_work before closing the session. */
+	if (!ret && first) {
+		ret = wait_for_completion_timeout(&s->frame_sequence_done, msecs_to_jiffies(5000)) ?
+		      0 : -ETIMEDOUT;
+		if (!ret && READ_ONCE(s->drc_pending))
+			return SC_ASYNC_DRC_PENDING;
+		if (!ret && !READ_ONCE(s->frame_sequence_seen))
+			ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EPROTO;
+		if (!ret) {
+			WRITE_ONCE(s->frame_continued, true);
+			mutex_lock(&c->lock);
+			ret = iris_hfi_queue_cmd_write_locked(c, resume, sizeof(resume));
+			mutex_unlock(&c->lock);
+			if (!ret)
+				WRITE_ONCE(b->frame_continues, b->frame_continues + 1);
+		}
+	}
+	if (!ret && previous) {
+		mutex_lock(&s->lock);
+		s->times.paired++;
+		if (!completion_done(&s->frame_input_done))
+			s->times.started_before_ebd++;
+		ret = sc_async_read_locked(inst, s, previous->data, previous->size,
+					   &previous->stamp, &previous->kind,
+					   &previous->frame_w, &previous->frame_h);
+		mutex_unlock(&s->lock);
+	}
+	if (!ret)
+		ret = wait_for_completion_timeout(&s->frame_input_done, msecs_to_jiffies(5000)) ?
+		      0 : -ETIMEDOUT;
+	mutex_lock(&s->lock);
+	if (!ret && !READ_ONCE(s->frame_input_seen) && READ_ONCE(s->drc_pending)) {
+		mutex_unlock(&s->lock);
+		return SC_ASYNC_DRC_PENDING;
+	}
+	if (!ret && !READ_ONCE(s->frame_input_seen))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EPROTO;
+	if (READ_ONCE(b->irq_error))
+		ret = READ_ONCE(b->irq_error);
+	if (!ret && READ_ONCE(s->failed))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	if (sc_decode_timing)
+		sc_timing_add(first ? &s->times.first_input : &s->times.input, start);
+	if (!ret) {
+		inst->sc_format = s->format;
+		b->bridge_copied++;
+	}
+out:
+	mutex_unlock(&s->lock);
+	if (ret < 0 && ret != -EAGAIN)
+		iris_sc_async_fault(inst, ret);
+	return ret;
 }
 
 int iris_sc_output2_export_fd(struct iris_inst *inst, struct iris_sc_output2_export_fd *req)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s;
 	struct sc_pool_buffer *buf;
 	bool ubwc_probe = false;
 	int ret = -EINVAL;
@@ -3819,25 +3640,30 @@ int iris_sc_output2_export_fd(struct iris_inst *inst, struct iris_sc_output2_exp
 		ubwc_probe = true;
 	else if (!req->timestamp || !req->token || req->fd != -1 || req->reserved)
 		return -EINVAL;
-	mutex_lock(&b->session_lock);
+	down_read(&inst->sc_handoff_rwsem);
+	s = inst->sc_session;
+	if (!s) {
+		up_read(&inst->sc_handoff_rwsem);
+		return -EINVAL;
+	}
+	mutex_lock(&s->lock);
 	if (!inst->sc_output2_export || !inst->hfi_session_opened ||
-	    b->active_session != inst ||
-	    req->slot >= b->pool_count[(ubwc_probe || b->single_stream_ubwc) ? 0 : 1])
+	    req->slot >= s->pool_count[(ubwc_probe || s->single_stream_ubwc) ? 0 : 1])
 		goto out;
 	if (READ_ONCE(inst->sc_drain_canceled) || READ_ONCE(b->irq_error) ||
-	    READ_ONCE(b->session_failed)) {
+	    READ_ONCE(s->failed)) {
 		ret = -EIO;
 		goto out;
 	}
 
 	if (ubwc_probe) {
-		buf = &b->pool[req->slot];
+		buf = &s->pool[req->slot];
 		if (!buf->output2_export) {
 			ret = -ENOENT;
 			goto out;
 		}
 	} else {
-		buf = &b->pool[(b->single_stream_ubwc ? 0u : SC_POOL_MAX) + req->slot];
+		buf = &s->pool[(s->single_stream_ubwc ? 0u : SC_POOL_MAX) + req->slot];
 		if (!buf->output2_export || !buf->leased_to_user ||
 		    buf->lease_token != req->token || buf->lease_stamp != req->timestamp) {
 			ret = -ESTALE;
@@ -3853,19 +3679,23 @@ int iris_sc_output2_export_fd(struct iris_inst *inst, struct iris_sc_output2_exp
 	req->fd = ret;
 	ret = 0;
 out:
-	mutex_unlock(&b->session_lock);
+	mutex_unlock(&s->lock);
+	up_read(&inst->sc_handoff_rwsem);
 	return ret;
 }
 
-/* session_lock serializes a consumer's lease with the worker and END. */
+/* s->lock and inst->sc_handoff_rwsem serialize a consumer's lease with the
+ * session worker and END, without blocking other concurrent sessions.
+ */
 int iris_sc_output2_handoff(struct iris_inst *inst, struct iris_sc_output2_handoff *req)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s;
 	struct sc_pool_buffer *buf;
 	unsigned int i;
 	int ret = -EINVAL;
 	bool fault = false;
-	u32 tag;
+	u32 tag = 0;
 
 	if (!inst->core->sc8180x_reorder)
 		return -ENOTTY;
@@ -3908,25 +3738,30 @@ int iris_sc_output2_handoff(struct iris_inst *inst, struct iris_sc_output2_hando
 		return ret;
 	}
 
-	down_read(&b->output2_sync_rwsem);
-	mutex_lock(&b->session_lock);
-	if (!inst->sc_output2_handoff || !inst->hfi_session_opened ||
-	    b->active_session != inst || !req->timestamp)
+	down_read(&inst->sc_handoff_rwsem);
+	s = inst->sc_session;
+	if (!s) {
+		up_read(&inst->sc_handoff_rwsem);
+		return -EINVAL;
+	}
+	mutex_lock(&s->lock);
+	if (!inst->sc_output2_handoff || !inst->hfi_session_opened || !req->timestamp)
 		goto out;
 	if (READ_ONCE(inst->sc_drain_canceled) || READ_ONCE(b->irq_error) ||
-	    READ_ONCE(b->session_failed)) {
+	    READ_ONCE(s->failed)) {
 		ret = -EIO;
 		goto out;
 	}
 
 	if (req->op == IRIS_SC_OUTPUT2_ACQUIRE) {
-		u32 stream = b->single_stream_ubwc ? 0u : 1u;
+		u32 stream = s->single_stream_ubwc ? 0u : 1u;
 		u32 base = stream ? SC_POOL_MAX : 0u;
+
 		if (req->token || req->slot)
 			goto out;
 		ret = -ENOENT;
-		for (i = 0; i < b->pool_count[stream]; i++) {
-			buf = &b->pool[base + i];
+		for (i = 0; i < s->pool_count[stream]; i++) {
+			buf = &s->pool[base + i];
 			if (!buf->lease_token || buf->lease_stamp != req->timestamp)
 				continue;
 			if (buf->leased_to_user) {
@@ -3942,13 +3777,14 @@ int iris_sc_output2_handoff(struct iris_inst *inst, struct iris_sc_output2_hando
 		goto out;
 	}
 	{
-		u32 stream = b->single_stream_ubwc ? 0u : 1u;
+		u32 stream = s->single_stream_ubwc ? 0u : 1u;
 		u32 base = stream ? SC_POOL_MAX : 0u;
 		bool defer_requeue = false;
+		unsigned long pflags;
 
-		if (req->op != IRIS_SC_OUTPUT2_RETURN || req->slot >= b->pool_count[stream])
+		if (req->op != IRIS_SC_OUTPUT2_RETURN || req->slot >= s->pool_count[stream])
 			goto out;
-		buf = &b->pool[base + req->slot];
+		buf = &s->pool[base + req->slot];
 		if ((!buf->import && !buf->output2_export) || !buf->leased_to_user || !buf->lease_token ||
 		    buf->lease_token != req->token || buf->lease_stamp != req->timestamp) {
 			ret = -ESTALE;
@@ -3965,12 +3801,12 @@ int iris_sc_output2_handoff(struct iris_inst *inst, struct iris_sc_output2_hando
 
 			buf->leased_to_user = false;
 			buf->lease_stamp = 0;
-			if (!b->single_stream_ubwc) {
-				mutex_unlock(&b->session_lock);
+			if (!s->single_stream_ubwc) {
+				mutex_unlock(&s->lock);
 				if (import) {
 					ret = dma_buf_end_cpu_access(import, DMA_FROM_DEVICE);
 					if (ret) {
-						mutex_lock(&b->session_lock);
+						mutex_lock(&s->lock);
 						buf->lease_token = 0;
 						fault = true;
 						goto out;
@@ -3980,59 +3816,60 @@ int iris_sc_output2_handoff(struct iris_inst *inst, struct iris_sc_output2_hando
 					sync_start = ktime_get_ns();
 				flush_kernel_vmap_range(cpu, sync_size);
 				sc_dma_sync_sgtable(b->core.dev, sgt, sync_size, DMA_FROM_DEVICE, false);
-				mutex_lock(&b->session_lock);
+				mutex_lock(&s->lock);
 				if (sc_decode_timing)
-					sc_timing_add(&b->times.sync_dev, sync_start);
+					sc_timing_add(&s->times.sync_dev, sync_start);
 			}
 			buf->lease_token = 0;
 			if (READ_ONCE(inst->sc_drain_canceled) || READ_ONCE(b->irq_error) ||
-			    READ_ONCE(b->session_failed) || !inst->hfi_session_opened ||
-			    b->active_session != inst) {
+			    READ_ONCE(s->failed) || !inst->hfi_session_opened) {
 				ret = -EIO;
 				fault = true;
 				goto out;
 			}
 		}
 
-		/* Do not advance the tag or return ownership until the matching ACK. */
-		disable_irq(b->irq);
+		/* Synchronize slot ownership with the IRQ via s->pipe_lock. */
+		spin_lock_irqsave(&s->pipe_lock, pflags);
 		ret = READ_ONCE(b->irq_error);
-		if (!ret && !(b->pool_seen[stream] & BIT(req->slot)))
+		if (!ret && READ_ONCE(s->failed))
+			ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+		if (!ret && !(s->pool_seen[stream] & BIT(req->slot)))
 			ret = -EPROTO;
-		if (!ret && b->single_stream_ubwc) {
-			unsigned long pflags;
-
-			spin_lock_irqsave(&b->pipe_lock, pflags);
-			b->pool_user_mask &= ~BIT(req->slot);
-			spin_unlock_irqrestore(&b->pipe_lock, pflags);
-		}
-		if (!ret && b->single_stream_ubwc && buf->fw_readonly) {
+		if (!ret && s->single_stream_ubwc)
+			s->pool_user_mask &= ~BIT(req->slot);
+		if (!ret && s->single_stream_ubwc && buf->fw_readonly) {
 			buf->user_returned = true;
 			defer_requeue = true;
+		} else if (!ret && READ_ONCE(s->drc_pending)) {
+			defer_requeue = true;
 		} else if (!ret) {
-			ret = sc_pool_next_tag(b->pool_output_tag[req->slot], SC_POOL_MODE(&b->core), &tag);
+			ret = sc_pool_next_tag(s->pool_output_tag[req->slot],
+					       SC_POOL_MODE(&b->core), &tag);
 			if (!ret && !sc_pool_output_tag_valid(tag, SC_POOL_MODE(&b->core)))
 				ret = -EPROTO;
 			if (!ret) {
-				b->pool_output_tag[req->slot] = tag;
-				b->pool_seen[stream] &= ~BIT(req->slot);
+				s->pool_output_tag[req->slot] = tag;
+				s->pool_seen[stream] &= ~BIT(req->slot);
+				if (tag / 32u > s->output_generation_highwater)
+					s->output_generation_highwater = tag / 32u;
 				if (tag / 32u > b->output_generation_highwater)
 					b->output_generation_highwater = tag / 32u;
 			}
 		}
-		enable_irq(b->irq);
+		spin_unlock_irqrestore(&s->pipe_lock, pflags);
 		if (!ret && !defer_requeue) {
 			mutex_lock(&b->core.lock);
-			ret = sc_async_publish_output_locked(b, inst->session_id, req->slot, tag);
+			ret = sc_async_publish_output_locked(b, s, req->slot, tag);
 			mutex_unlock(&b->core.lock);
 		}
 	}
 	if (!ret)
-		WRITE_ONCE(b->handed_back, b->handed_back + 1);
+		WRITE_ONCE(s->handed_back, s->handed_back + 1);
 	fault = ret != 0;
 out:
-	mutex_unlock(&b->session_lock);
-	up_read(&b->output2_sync_rwsem);
+	mutex_unlock(&s->lock);
+	up_read(&inst->sc_handoff_rwsem);
 	if (fault)
 		iris_sc_async_fault(inst, ret);
 	else if (!ret && req->op == IRIS_SC_OUTPUT2_RETURN)
@@ -4040,148 +3877,764 @@ out:
 	return ret;
 }
 
-static int sc_async_read_locked(struct iris_inst *inst,void *capture,u32 bytes,u64 *stamp,u32 *kind)
+static int sc_async_read_locked(struct iris_inst *inst, struct sc8180x_session *s,
+				void *capture, u32 bytes, u64 *stamp, u32 *kind,
+				u32 *frame_w, u32 *frame_h)
 {
- struct sc8180x_boot *b=container_of(inst->core,struct sc8180x_boot,core);
- struct sc_pipe_entry output;
- struct sc_pool_buffer *buf;
- unsigned long flags;
- u32 tag;
- u64 start = 0;
- int ret=-EINVAL;
- lockdep_assert_held(&b->session_lock);
- if(!capture || bytes<b->format.capture_size || b->session_failed)goto out;
- spin_lock_irqsave(&b->pipe_lock,flags);ret=sc_pipe_take(&b->pipe,&output);spin_unlock_irqrestore(&b->pipe_lock,flags);
- if(ret)goto out;
- buf = &b->pool[(b->single_stream_ubwc ? 0u : SC_POOL_MAX) + output.slot];
- if (inst->sc_output2_handoff &&
-     ((!buf->import && !buf->output2_export) || !output.stamp || buf->lease_token)) {
-  ret = -EPROTO;
-  goto out;
- }
- dma_rmb();
- if (sc_decode_timing)
-  start = ktime_get_ns();
- /* FBD returned this slot. Hidden frames and EOS never read the CPU view. */
- if (buf->import) {
-  ret = dma_buf_begin_cpu_access(buf->import, DMA_FROM_DEVICE);
-  if (ret)
-   goto out;
- }
- /* MSM PRIME has no begin_cpu_access callback. Invalidate the imported
-  * backing (and any vmap alias) after the verified FBD, before reading it.
-  */
- if (buf->sgt && !b->single_stream_ubwc) {
-  u64 sync_start = sc_decode_timing ? ktime_get_ns() : 0;
-  size_t sync_size = PAGE_ALIGN(buf->size);
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc_pipe_entry output;
+	struct sc_pool_buffer *buf;
+	unsigned long flags;
+	u32 tag = 0;
+	u64 start = 0;
+	bool publish = false;
+	int ret = -EINVAL;
 
-  invalidate_kernel_vmap_range(buf->cpu, sync_size);
-  sc_dma_sync_sgtable(b->core.dev, buf->sgt, sync_size, DMA_FROM_DEVICE, true);
-  if (sc_decode_timing)
-   sc_timing_add(&b->times.sync_cpu, sync_start);
- }
- if (inst->sc_output2_handoff) {
-  /* CAPTURE carries just the timestamp. Hold the FBD slot until RETURN,
-   * including the CPU access transaction for a legacy MSM import. */
+	lockdep_assert_held(&s->lock);
+	if (!capture || bytes < s->format.capture_size || READ_ONCE(s->failed))
+		goto out;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	ret = sc_pipe_take(&s->pipe, &output);
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	if (ret)
+		goto out;
+	if (frame_w)
+		*frame_w = output.frame_w;
+	if (frame_h)
+		*frame_h = output.frame_h;
+	buf = &s->pool[(s->single_stream_ubwc ? 0u : SC_POOL_MAX) + output.slot];
+	if (inst->sc_output2_handoff &&
+	    ((!buf->import && !buf->output2_export) || !output.stamp || buf->lease_token)) {
+		ret = -EPROTO;
+		goto out;
+	}
+	dma_rmb();
+	if (sc_decode_timing)
+		start = ktime_get_ns();
+	/* FBD returned this slot. Hidden frames and EOS never read the CPU view. */
+	if (buf->import) {
+		ret = dma_buf_begin_cpu_access(buf->import, DMA_FROM_DEVICE);
+		if (ret)
+			goto out;
+	}
+	/* MSM PRIME has no begin_cpu_access callback. Invalidate the imported
+	 * backing (and any vmap alias) after the verified FBD, before reading it.
+	 */
+	if (buf->sgt && !s->single_stream_ubwc) {
+		u64 sync_start = sc_decode_timing ? ktime_get_ns() : 0;
+		size_t sync_size = PAGE_ALIGN(buf->size);
 
-  spin_lock_irqsave(&b->pipe_lock, flags);
-  ret = sc_pipe_deliver(&b->pipe, output.token);
-  spin_unlock_irqrestore(&b->pipe_lock, flags);
-  if (ret) {
-   if (buf->import)
-    dma_buf_end_cpu_access(buf->import, DMA_FROM_DEVICE);
-   goto out;
-  }
-  buf->lease_stamp = output.stamp;
-  buf->lease_token = output.token;
-  *stamp = output.stamp;
-  *kind = output.kind;
-  b->imported_frames++;
-  b->handed_off++;
-  b->frame_completed++;
-  b->bridge_completed++;
-  goto out;
- }
- sc_next_copy_capture(capture, buf->cpu, &b->format);
- if (buf->import) {
-  ret = dma_buf_end_cpu_access(buf->import, DMA_FROM_DEVICE);
-  if (ret)
-   goto out;
-  b->imported_frames++;
- }
- if (buf->sgt) {
-  flush_kernel_vmap_range(buf->cpu, PAGE_ALIGN(buf->size));
-  dma_sync_sgtable_for_device(b->core.dev, buf->sgt, DMA_FROM_DEVICE);
- }
- if (sc_decode_timing) {
-  sc_timing_add(&b->times.copy, start);
-  start = ktime_get_ns();
- }
- *stamp=output.stamp;*kind=output.kind;
- disable_irq(b->irq);
- ret=sc_pool_next_tag(b->pool_output_tag[output.slot],SC_POOL_MODE(&b->core),&tag);
- if(!ret)ret=!sc_pool_output_tag_valid(tag,SC_POOL_MODE(&b->core)) ||
-     !(b->pool_seen[1]&BIT(output.slot))?-EPROTO:READ_ONCE(b->irq_error);
- if(!ret) {
-  spin_lock_irqsave(&b->pipe_lock,flags);ret=sc_pipe_deliver(&b->pipe,output.token);spin_unlock_irqrestore(&b->pipe_lock,flags);
- }
- if(!ret) {
-  b->pool_output_tag[output.slot]=tag;b->pool_seen[1]&=~BIT(output.slot);
-  if(tag/32u>b->output_generation_highwater)b->output_generation_highwater=tag/32u;
-  b->frame_completed++;b->bridge_completed++;
- }
- enable_irq(b->irq);
- if(!ret) {
-  mutex_lock(&b->core.lock);
-  ret = sc_async_publish_output_locked(b, inst->session_id, output.slot, tag);
-  mutex_unlock(&b->core.lock);
- }
- if (sc_decode_timing)
-  sc_timing_add(&b->times.recycle, start);
- out:
- return ret;
+		invalidate_kernel_vmap_range(buf->cpu, sync_size);
+		sc_dma_sync_sgtable(b->core.dev, buf->sgt, sync_size, DMA_FROM_DEVICE, true);
+		if (sc_decode_timing)
+			sc_timing_add(&s->times.sync_cpu, sync_start);
+	}
+	if (inst->sc_output2_handoff) {
+		/* CAPTURE carries just the timestamp. Hold the FBD slot until RETURN,
+		 * including the CPU access transaction for a legacy MSM import. */
+		spin_lock_irqsave(&s->pipe_lock, flags);
+		ret = sc_pipe_deliver(&s->pipe, output.token);
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		if (ret) {
+			if (buf->import)
+				dma_buf_end_cpu_access(buf->import, DMA_FROM_DEVICE);
+			goto out;
+		}
+		buf->lease_stamp = output.stamp;
+		buf->lease_token = output.token;
+		*stamp = output.stamp;
+		*kind = output.kind;
+		s->imported_frames++;
+		s->handed_off++;
+		s->frame_completed++;
+		b->frame_completed++;
+		b->bridge_completed++;
+		goto out;
+	}
+	sc_next_copy_capture(capture, buf->cpu, &s->format);
+	if (buf->import) {
+		ret = dma_buf_end_cpu_access(buf->import, DMA_FROM_DEVICE);
+		if (ret)
+			goto out;
+		s->imported_frames++;
+	}
+	if (buf->sgt) {
+		flush_kernel_vmap_range(buf->cpu, PAGE_ALIGN(buf->size));
+		dma_sync_sgtable_for_device(b->core.dev, buf->sgt, DMA_FROM_DEVICE);
+	}
+	if (sc_decode_timing) {
+		sc_timing_add(&s->times.copy, start);
+		start = ktime_get_ns();
+	}
+	*stamp = output.stamp;
+	*kind = output.kind;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	ret = sc_pool_next_tag(s->pool_output_tag[output.slot], SC_POOL_MODE(&b->core), &tag);
+	if (!ret)
+		ret = !sc_pool_output_tag_valid(tag, SC_POOL_MODE(&b->core)) ||
+		      !(s->pool_seen[1] & BIT(output.slot)) ? -EPROTO : READ_ONCE(b->irq_error);
+	if (!ret && READ_ONCE(s->failed))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	if (!ret)
+		ret = sc_pipe_deliver(&s->pipe, output.token);
+	if (!ret) {
+		if (!READ_ONCE(s->drc_pending)) {
+			s->pool_output_tag[output.slot] = tag;
+			s->pool_seen[1] &= ~BIT(output.slot);
+			if (tag / 32u > s->output_generation_highwater)
+				s->output_generation_highwater = tag / 32u;
+			if (tag / 32u > b->output_generation_highwater)
+				b->output_generation_highwater = tag / 32u;
+			publish = true;
+		}
+		s->frame_completed++;
+		b->frame_completed++;
+		b->bridge_completed++;
+	}
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	if (publish) {
+		mutex_lock(&b->core.lock);
+		ret = sc_async_publish_output_locked(b, s, output.slot, tag);
+		mutex_unlock(&b->core.lock);
+	}
+	if (sc_decode_timing)
+		sc_timing_add(&s->times.recycle, start);
+out:
+	return ret;
 }
 
-int iris_sc_async_read(struct iris_inst *inst,void *capture,u32 bytes,u64 *stamp,u32 *kind)
+int iris_sc_async_read(struct iris_inst *inst, void *capture, u32 bytes, u64 *stamp, u32 *kind,
+		       u32 *frame_w, u32 *frame_h)
 {
- struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
- int ret;
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	int ret;
 
- mutex_lock(&b->session_lock);
- ret = sc_async_read_locked(inst, capture, bytes, stamp, kind);
- mutex_unlock(&b->session_lock);
- if(ret && ret!=-EAGAIN)iris_sc_async_fault(inst,ret);
- return ret;
+	if (!s)
+		return -EIO;
+	mutex_lock(&s->lock);
+	ret = sc_async_read_locked(inst, s, capture, bytes, stamp, kind, frame_w, frame_h);
+	mutex_unlock(&s->lock);
+	if (ret && ret != -EAGAIN)
+		iris_sc_async_fault(inst, ret);
+	return ret;
+}
+
+static int sc_session_flush_one(struct sc8180x_boot *b, struct sc8180x_session *s,
+				struct iris_inst *inst, u32 flush_type)
+{
+	struct iris_core *c = &b->core;
+	u32 pkt[4] = {16, HFI_CMD_SESSION_FLUSH, inst->session_id, flush_type};
+	int ret;
+
+	if (READ_ONCE(b->irq_error))
+		return READ_ONCE(b->irq_error);
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	reinit_completion(&inst->completion);
+	reinit_completion(&s->cmd_done);
+	WRITE_ONCE(s->cmd_reply_type, 0);
+	WRITE_ONCE(s->cmd_reply_id, 0);
+	WRITE_ONCE(s->cmd_reply_error, 0);
+	WRITE_ONCE(s->cmd_expected, HFI_MSG_SESSION_FLUSH);
+	mutex_unlock(&inst->lock);
+	mutex_lock(&c->lock);
+	ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
+	mutex_unlock(&c->lock);
+	if (!ret)
+		ret = wait_for_completion_timeout(&s->cmd_done, msecs_to_jiffies(5000)) ?
+		      0 : -ETIMEDOUT;
+	mutex_lock(&inst->lock);
+	if (READ_ONCE(b->irq_error))
+		return READ_ONCE(b->irq_error);
+	if (READ_ONCE(s->failed))
+		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	if (ret)
+		return ret;
+	if (!completion_done(&inst->completion) ||
+	    READ_ONCE(s->cmd_reply_type) != HFI_MSG_SESSION_FLUSH ||
+	    READ_ONCE(s->cmd_reply_id) != inst->session_id ||
+	    READ_ONCE(s->cmd_reply_error))
+		return -EPROTO;
+	WRITE_ONCE(s->cmd_expected, 0);
+	return 0;
+}
+
+static int sc_session_flush_output(struct sc8180x_boot *b, struct sc8180x_session *s,
+				   struct iris_inst *inst)
+{
+	struct iris_core *c = &b->core;
+	u32 exp0 = s->pool_count[0] ? BIT(s->pool_count[0]) - 1 : 0;
+	u32 exp1 = s->pool_count[1] ? BIT(s->pool_count[1]) - 1 : 0;
+	int ret;
+
+	ret = sc_session_flush_one(b, s, inst, HFI_FLUSH_OUTPUT);
+	if (!ret && !s->single_stream_ubwc && s->pool_seen[1] != exp1)
+		ret = sc_session_flush_one(b, s, inst, HFI_FLUSH_OUTPUT2);
+	if (ret)
+		return ret;
+	if (s->pool_seen[0] != exp0 || s->pool_seen[1] != exp1) {
+		dev_err(c->dev, "SC8180X DRC FLUSH pool audit sid=%u seen=%#x/%#x exp=%#x/%#x\n",
+			inst->session_id, s->pool_seen[0], s->pool_seen[1], exp0, exp1);
+		return -EPROTO;
+	}
+	return 0;
+}
+
+static int sc_session_release_scratch(struct sc8180x_boot *b, struct sc8180x_session *s,
+				      struct iris_inst *inst)
+{
+	struct iris_core *c = &b->core;
+	unsigned int i;
+	int ret = 0;
+
+	/* Release only scratch buffers (types 6..8); preserve PERSIST (4..5). */
+	for (i = 2; i < ARRAY_SIZE(s->internal); i++) {
+		u32 pkt[9];
+
+		if (!s->internal[i].cpu)
+			continue;
+		pkt[0] = 36;
+		pkt[1] = HFI_CMD_SESSION_RELEASE_BUFFERS;
+		pkt[2] = inst->session_id;
+		pkt[3] = s->internal[i].type;
+		pkt[4] = s->internal[i].size;
+		pkt[5] = 0;
+		pkt[6] = 1; /* response_req */
+		pkt[7] = 1; /* num_buffers */
+		pkt[8] = lower_32_bits(s->internal[i].iova);
+
+		reinit_completion(&inst->completion);
+		reinit_completion(&s->cmd_done);
+		WRITE_ONCE(s->cmd_reply_type, 0);
+		WRITE_ONCE(s->cmd_reply_id, 0);
+		WRITE_ONCE(s->cmd_reply_error, 0);
+		WRITE_ONCE(s->cmd_expected, HFI_MSG_SESSION_RELEASE_BUFFERS);
+		mutex_unlock(&inst->lock);
+		mutex_lock(&c->lock);
+		ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
+		mutex_unlock(&c->lock);
+		if (!ret)
+			ret = wait_for_completion_timeout(&s->cmd_done, msecs_to_jiffies(5000)) ?
+			      0 : -ETIMEDOUT;
+		mutex_lock(&inst->lock);
+		if (READ_ONCE(b->irq_error))
+			return READ_ONCE(b->irq_error);
+		if (READ_ONCE(s->failed))
+			return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+		if (ret)
+			return ret;
+		if (!completion_done(&inst->completion) ||
+		    READ_ONCE(s->cmd_reply_type) != HFI_MSG_SESSION_RELEASE_BUFFERS ||
+		    READ_ONCE(s->cmd_reply_id) != inst->session_id ||
+		    READ_ONCE(s->cmd_reply_error))
+			return -EPROTO;
+		WRITE_ONCE(s->cmd_expected, 0);
+
+		dma_free_coherent(c->dev, s->internal[i].size,
+				  s->internal[i].cpu, s->internal[i].iova);
+		mutex_lock(&b->session_lock);
+		b->total_iova_bytes -= min_t(u64, b->total_iova_bytes, s->internal[i].size);
+		s->iova_bytes -= min_t(u64, s->iova_bytes, s->internal[i].size);
+		mutex_unlock(&b->session_lock);
+		s->internal[i].cpu = NULL;
+		s->internal[i].iova = 0;
+		s->internal[i].size = 0;
+		s->internal[i].type = 0;
+	}
+	return 0;
+}
+
+static void sc_session_free_pool(struct sc8180x_boot *b, struct sc8180x_session *s)
+{
+	u64 freed = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(s->pool); i++) {
+		struct sc_pool_buffer *buf = &s->pool[i];
+
+		if (buf->import) {
+			if (buf->lease_token)
+				dma_buf_end_cpu_access(buf->import, DMA_FROM_DEVICE);
+			dma_buf_vunmap_unlocked(buf->import, &buf->map);
+			dma_buf_unmap_attachment_unlocked(buf->attachment, buf->sgt,
+							  DMA_FROM_DEVICE);
+			dma_buf_detach(buf->import, buf->attachment);
+			dma_buf_put(buf->import);
+			freed += buf->size;
+		} else if (buf->output2_export) {
+			dma_buf_put(buf->output2_export);
+			freed += buf->size;
+		} else if (buf->sgt) {
+			dma_vunmap_noncontiguous(b->core.dev, buf->cpu);
+			dma_free_noncontiguous(b->core.dev, PAGE_ALIGN(buf->size),
+					       buf->sgt, DMA_FROM_DEVICE);
+			freed += buf->size;
+		} else if (buf->cpu) {
+			dma_free_coherent(b->core.dev, buf->size, buf->cpu, buf->iova);
+			freed += buf->size;
+		}
+		*buf = (struct sc_pool_buffer){};
+	}
+	s->pool_count[0] = s->pool_count[1] = 0;
+	s->pool_seen[0] = s->pool_seen[1] = 0;
+	s->pool_user_mask = 0;
+	if (freed) {
+		mutex_lock(&b->session_lock);
+		b->total_iova_bytes -= min(b->total_iova_bytes, freed);
+		s->iova_bytes -= min(s->iova_bytes, freed);
+		mutex_unlock(&b->session_lock);
+	}
+}
+
+static int sc_session_set_drc_output2_size(struct sc8180x_boot *b, struct sc8180x_session *s,
+					   struct iris_inst *inst)
+{
+	u32 pkt[8] = {32, 0x11001, inst->session_id, 1, 0x1001, 3,
+		      s->format.width, s->format.height};
+	int ret;
+
+	mutex_unlock(&inst->lock);
+	ret = sc_send_vpx_property(b, s, pkt, sizeof(pkt));
+	mutex_lock(&inst->lock);
+	return ret;
+}
+
+static int sc_session_set_drc_bufs(struct sc8180x_boot *b, struct sc8180x_session *s,
+				   struct iris_inst *inst)
+{
+	struct iris_core *c = &b->core;
+	struct iris_hfi_queue_header *q = c->command_queue.qhdr;
+	u32 pkts[30];
+	u32 total_words, at, bytes, target_widx = 0;
+	int ret = 0;
+
+	if (!q)
+		return -EIO;
+	if (s->single_stream_ubwc) {
+		u32 up[15] = {
+			32, 0x11001, inst->session_id, 1, 0x201001, 2, s->req_min_output, s->req_min_output,
+			28, 0x11001, inst->session_id, 1, 0x20100c, 2, s->req_output,
+		};
+		memcpy(pkts, up, sizeof(up));
+		total_words = ARRAY_SIZE(up);
+	} else {
+		u32 sp[30] = {
+			32, 0x11001, inst->session_id, 1, 0x201001, 2, s->req_min_output, s->req_min_output,
+			32, 0x11001, inst->session_id, 1, 0x201001, 3, s->req_min_output2, s->req_min_output2,
+			28, 0x11001, inst->session_id, 1, 0x20100c, 2, s->req_output,
+			28, 0x11001, inst->session_id, 1, 0x20100c, 3, s->req_output2,
+		};
+		memcpy(pkts, sp, sizeof(sp));
+		total_words = ARRAY_SIZE(sp);
+	}
+	mutex_unlock(&inst->lock);
+	mutex_lock(&c->lock);
+	for (at = 0; at < total_words; at += bytes / 4) {
+		bytes = pkts[at];
+		ret = at + bytes / 4 == total_words ?
+			iris_hfi_queue_cmd_write_locked(c, pkts + at, bytes) :
+			iris_hfi_queue_cmd_enqueue_locked(c, pkts + at, bytes);
+		if (ret)
+			break;
+	}
+	if (!ret)
+		target_widx = READ_ONCE(q->write_idx);
+	mutex_unlock(&c->lock);
+	if (!ret)
+		ret = sc_wait_cmd_consumed(b, s, target_widx);
+	mutex_lock(&inst->lock);
+	if (READ_ONCE(b->irq_error))
+		ret = READ_ONCE(b->irq_error);
+	if (!ret && READ_ONCE(s->failed))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	return ret;
+}
+
+static int sc_session_internal_scratch(struct sc8180x_boot *b, struct sc8180x_session *s,
+				       struct iris_inst *inst)
+{
+	struct iris_core *c = &b->core;
+	struct iris_hfi_queue_header *qhdr = c->command_queue.qhdr;
+	static const u32 types[5] = {
+		HFI_BUFFER_INTERNAL_PERSIST,
+		HFI_BUFFER_INTERNAL_PERSIST_1,
+		HFI_BUFFER_INTERNAL_SCRATCH,
+		HFI_BUFFER_INTERNAL_SCRATCH_1,
+		HFI_BUFFER_INTERNAL_SCRATCH_2,
+	};
+	u32 target_widx = 0;
+	unsigned int i, last = 0;
+	bool any = false;
+	int ret = 0;
+
+	if (!qhdr)
+		return -EIO;
+	for (i = 2; i < ARRAY_SIZE(types); i++) {
+		if (!s->req_internal[i])
+			continue;
+		if (s->req_internal[i] > sc_internal_limit(&s->format, types[i]))
+			return -E2BIG;
+		any = true;
+		last = i;
+	}
+	if (!any)
+		return 0;
+	for (i = 2; i < ARRAY_SIZE(types); i++) {
+		if (!s->req_internal[i])
+			continue;
+		s->internal[i].type = types[i];
+		s->internal[i].size = s->req_internal[i];
+		s->internal[i].cpu = dma_alloc_coherent(c->dev, s->internal[i].size,
+							&s->internal[i].iova, GFP_KERNEL);
+		if (!s->internal[i].cpu || s->internal[i].iova > U32_MAX ||
+		    !sc_next_dma_range(lower_32_bits(s->internal[i].iova), s->internal[i].size,
+				      sc_internal_limit(&s->format, types[i])))
+			return -ENOMEM;
+	}
+	mutex_unlock(&inst->lock);
+	mutex_lock(&c->lock);
+	for (i = 2; i < ARRAY_SIZE(types); i++) {
+		if (!s->internal[i].cpu)
+			continue;
+		u32 pkt[9] = {
+			36, 0x11002, inst->session_id, types[i], s->internal[i].size, 0,
+			s->internal[i].size, 1, (u32)s->internal[i].iova
+		};
+
+		if (i == last)
+			ret = iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt));
+		else
+			ret = iris_hfi_queue_cmd_enqueue_locked(c, pkt, sizeof(pkt));
+		if (ret)
+			break;
+	}
+	if (!ret)
+		target_widx = READ_ONCE(qhdr->write_idx);
+	mutex_unlock(&c->lock);
+	if (!ret)
+		ret = sc_wait_cmd_consumed(b, s, target_widx);
+	mutex_lock(&inst->lock);
+	if (READ_ONCE(b->irq_error))
+		ret = READ_ONCE(b->irq_error);
+	if (!ret && READ_ONCE(s->failed))
+		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+	return ret;
+}
+
+bool iris_sc_async_drc_pending(struct iris_inst *inst)
+{
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+
+	return s && READ_ONCE(s->drc_pending);
+}
+
+bool iris_sc_async_drc_waiting(struct iris_inst *inst)
+{
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+
+	return s && READ_ONCE(s->drc_pending) && READ_ONCE(s->drc_wait_capture);
+}
+
+void iris_sc_async_drc_capture_ready(struct iris_inst *inst)
+{
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	unsigned long flags;
+
+	if (!s)
+		return;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	if (s->drc_pending && s->drc_phase == SC_DRC_WAIT_CAPTURE)
+		WRITE_ONCE(s->drc_wait_capture, false);
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+}
+
+void iris_sc_async_drc_capture_stopped(struct iris_inst *inst)
+{
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	unsigned long flags;
+
+	if (!s)
+		return;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	if (s->drc_pending)
+		WRITE_ONCE(s->drc_wait_capture, true);
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+}
+
+int iris_sc_async_drc_step(struct iris_inst *inst, bool dst_done_empty)
+{
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct iris_core *c = &b->core;
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	struct v4l2_event ev = { .type = V4L2_EVENT_SOURCE_CHANGE };
+	u32 resume[3] = {12, 0x21100d, inst->session_id};
+	unsigned long flags;
+	enum sc_drc_phase phase;
+	struct sc_decode_format new_fmt;
+	u32 drc_type;
+	bool same_layout;
+	int ret = 0;
+
+	if (!s)
+		return -EIO;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	if (!s->drc_pending) {
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		return 0;
+	}
+	phase = s->drc_phase;
+	new_fmt = s->drc_new_format;
+	drc_type = s->drc_type;
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+
+	if (phase == SC_DRC_DRAIN_OLD) {
+		if (!dst_done_empty)
+			return 0;
+
+		same_layout = drc_type == 0x1000001 &&
+			new_fmt.stride == s->format.stride &&
+			new_fmt.scanlines == s->format.scanlines &&
+			new_fmt.uv_lines == s->format.uv_lines &&
+			new_fmt.capture_size == s->format.capture_size;
+
+		if (same_layout) {
+			mutex_lock(&s->lock);
+			mutex_lock(&inst->lock);
+			s->format = new_fmt;
+			inst->sc_hfi_format = new_fmt;
+			inst->sc_format = new_fmt;
+			inst->crop.left = 0;
+			inst->crop.top = 0;
+			inst->crop.width = new_fmt.width;
+			inst->crop.height = new_fmt.height;
+			inst->dqbuf_crop_valid = false;
+			inst->sc_source_seen = true;
+			inst->core->sc_source_events++;
+			ev.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION;
+			v4l2_event_queue_fh(&inst->fh, &ev);
+			mutex_unlock(&inst->lock);
+
+			spin_lock_irqsave(&s->pipe_lock, flags);
+			s->drc_pending = false;
+			s->drc_phase = SC_DRC_NONE;
+			s->frame_sequence_seen = true;
+			WRITE_ONCE(s->frame_continued, true);
+			if (!READ_ONCE(s->frame_input_seen))
+				reinit_completion(&s->frame_input_done);
+			spin_unlock_irqrestore(&s->pipe_lock, flags);
+
+			mutex_lock(&c->lock);
+			ret = iris_hfi_queue_cmd_write_locked(c, resume, sizeof(resume));
+			mutex_unlock(&c->lock);
+			if (!ret)
+				WRITE_ONCE(b->frame_continues, b->frame_continues + 1);
+			mutex_unlock(&s->lock);
+			if (!ret && !READ_ONCE(s->frame_input_seen))
+				ret = wait_for_completion_timeout(&s->frame_input_done,
+								  msecs_to_jiffies(5000)) ?
+				      0 : -ETIMEDOUT;
+			if (!ret && !READ_ONCE(s->frame_input_seen))
+				ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EPROTO;
+			if (READ_ONCE(b->irq_error))
+				ret = READ_ONCE(b->irq_error);
+			if (!ret && READ_ONCE(s->failed))
+				ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+			if (!ret) {
+				b->bridge_copied++;
+				return SC_ASYNC_DRC_PENDING;
+			}
+			return ret;
+		}
+
+		/* Resolution / plane layout changed: publish new V4L2 format and
+		 * notify userspace to release leases & reconfigure CAPTURE. */
+		mutex_lock(&inst->lock);
+		inst->sc_format = new_fmt;
+		inst->fmt_src->fmt.pix_mp.width = new_fmt.width;
+		inst->fmt_src->fmt.pix_mp.height = new_fmt.height;
+		inst->fmt_dst->fmt.pix_mp.width = new_fmt.stride / sc_format_sample_bytes(&new_fmt);
+		inst->fmt_dst->fmt.pix_mp.height = new_fmt.scanlines;
+		inst->fmt_dst->fmt.pix_mp.plane_fmt[0].bytesperline = new_fmt.stride;
+		inst->fmt_dst->fmt.pix_mp.plane_fmt[0].sizeimage = new_fmt.capture_size;
+		inst->buffers[BUF_OUTPUT].size = new_fmt.capture_size;
+		inst->crop.left = 0;
+		inst->crop.top = 0;
+		inst->crop.width = new_fmt.width;
+		inst->crop.height = new_fmt.height;
+		inst->dqbuf_crop_valid = false;
+		inst->sc_source_seen = true;
+		inst->core->sc_source_events++;
+		spin_lock_irqsave(&s->pipe_lock, flags);
+		s->drc_phase = SC_DRC_WAIT_CAPTURE;
+		WRITE_ONCE(s->drc_wait_capture, true);
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		ev.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION;
+		v4l2_event_queue_fh(&inst->fh, &ev);
+		mutex_unlock(&inst->lock);
+		return 0;
+	}
+
+	/* Phase 2 -> 3: wait for CAPTURE STREAMON and all old user leases returned. */
+	if (READ_ONCE(s->drc_wait_capture))
+		return 0;
+	if (inst->sc_output2_handoff &&
+	    (READ_ONCE(s->handed_back) < READ_ONCE(s->handed_off) ||
+	     READ_ONCE(s->pool_user_mask)))
+		return 0;
+
+	down_write(&inst->sc_handoff_rwsem);
+	mutex_lock(&s->lock);
+	mutex_lock(&inst->lock);
+
+	ret = sc_session_flush_output(b, s, inst);
+	if (!ret)
+		ret = sc_session_release_scratch(b, s, inst);
+	if (!ret) {
+		sc_session_free_pool(b, s);
+		if (new_fmt.visible_size > s->format.visible_size) {
+			void *vis = kvzalloc(new_fmt.visible_size, GFP_KERNEL);
+
+			if (!vis) {
+				ret = -ENOMEM;
+			} else {
+				kvfree(s->frame_visible);
+				s->frame_visible = vis;
+			}
+		}
+	}
+	if (!ret) {
+		s->format = new_fmt;
+		inst->sc_hfi_format = new_fmt;
+		b->format = new_fmt;
+		c->sc_format = new_fmt;
+		if (!s->single_stream_ubwc)
+			ret = sc_session_set_drc_output2_size(b, s, inst);
+	}
+	if (!ret)
+		ret = sc_session_query(b, s, inst);
+	if (!ret)
+		ret = sc_session_set_drc_bufs(b, s, inst);
+	if (!ret) {
+		u64 need = (u64)s->req_internal[2] + s->req_internal[3] + s->req_internal[4] +
+			   (u64)s->req_min_output * s->req_output +
+			   (s->single_stream_ubwc ? 0 : (u64)s->req_min_output2 * s->req_output2);
+
+		mutex_lock(&b->session_lock);
+		if (b->total_iova_bytes + need > SC_TOTAL_IOVA_BUDGET) {
+			ret = -ENOMEM;
+			dev_warn(c->dev,
+				 "SC8180X DRC IOVA budget exceeded sid=%u need=%llu used=%llu\n",
+				 inst->session_id, need, b->total_iova_bytes);
+		} else {
+			s->iova_bytes += need;
+			b->total_iova_bytes += need;
+		}
+		mutex_unlock(&b->session_lock);
+	}
+	if (!ret)
+		ret = sc_session_internal_scratch(b, s, inst);
+	if (!ret)
+		ret = sc_session_fill_pool(b, s, inst);
+	if (!ret) {
+		mutex_lock(&b->session_lock);
+		sc_recalc_perf(b, "drc");
+		mutex_unlock(&b->session_lock);
+
+		spin_lock_irqsave(&s->pipe_lock, flags);
+		s->drc_pending = false;
+		s->drc_phase = SC_DRC_NONE;
+		s->frame_sequence_seen = true;
+		WRITE_ONCE(s->frame_continued, true);
+		if (!READ_ONCE(s->frame_input_seen))
+			reinit_completion(&s->frame_input_done);
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+
+		mutex_unlock(&inst->lock);
+		mutex_lock(&c->lock);
+		ret = iris_hfi_queue_cmd_write_locked(c, resume, sizeof(resume));
+		mutex_unlock(&c->lock);
+		if (!ret)
+			WRITE_ONCE(b->frame_continues, b->frame_continues + 1);
+		mutex_unlock(&s->lock);
+		up_write(&inst->sc_handoff_rwsem);
+
+		if (!ret && !READ_ONCE(s->frame_input_seen))
+			ret = wait_for_completion_timeout(&s->frame_input_done,
+							  msecs_to_jiffies(5000)) ?
+			      0 : -ETIMEDOUT;
+		if (!ret && !READ_ONCE(s->frame_input_seen))
+			ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EPROTO;
+		if (READ_ONCE(b->irq_error))
+			ret = READ_ONCE(b->irq_error);
+		if (!ret && READ_ONCE(s->failed))
+			ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
+		dev_info(c->dev, "SC8180X DRC sid=%u -> %ux%u buffers=%u/%u ret=%d\n",
+			 inst->session_id, new_fmt.width, new_fmt.height,
+			 s->pool_count[0], s->pool_count[1], ret);
+		if (!ret) {
+			b->bridge_copied++;
+			return SC_ASYNC_DRC_PENDING;
+		}
+		return ret;
+	}
+
+	mutex_unlock(&inst->lock);
+	mutex_unlock(&s->lock);
+	up_write(&inst->sc_handoff_rwsem);
+	dev_err(c->dev, "SC8180X DRC sid=%u -> %ux%u failed ret=%d\n",
+		inst->session_id, new_fmt.width, new_fmt.height, ret);
+	return ret;
 }
 
 int iris_sc_async_eos(struct iris_inst *inst)
 {
- struct sc8180x_boot *b=container_of(inst->core,struct sc8180x_boot,core);
- unsigned long flags;
- u32 packet[15];int ret;
- mutex_lock(&b->session_lock);
- spin_lock_irqsave(&b->pipe_lock,flags);ret=sc_pipe_eos(&b->pipe);spin_unlock_irqrestore(&b->pipe_lock,flags);
- if(!ret) {
-  sc_frame_eos(packet,inst->session_id,lower_32_bits(b->frame_input_iova));
-  if (sc_codec_is_vpx(b->format.codec)) {
-   packet[9] = 0;
-   packet[12] = SC_FRAME_EOS_DUMMY_ADDR;
-  }
-  WRITE_ONCE(b->eos_armed,true);b->eos_requests++;
-  mutex_lock(&b->core.lock);ret=iris_hfi_queue_cmd_write_locked(&b->core,packet,sizeof(packet));mutex_unlock(&b->core.lock);
- }
- mutex_unlock(&b->session_lock);
- if(ret)iris_sc_async_fault(inst,ret);
- return ret;
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	unsigned long flags;
+	u32 packet[15];
+	int ret;
+
+	if (!s)
+		return -EIO;
+	mutex_lock(&s->lock);
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	ret = sc_pipe_eos(&s->pipe);
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	if (!ret) {
+		sc_frame_eos(packet, inst->session_id, lower_32_bits(s->frame_input_iova));
+		if (sc_codec_is_vpx(s->format.codec)) {
+			packet[9] = 0;
+			packet[12] = SC_FRAME_EOS_DUMMY_ADDR;
+		}
+		WRITE_ONCE(s->eos_armed, true);
+		s->eos_requests++;
+		b->eos_requests++;
+		mutex_lock(&b->core.lock);
+		ret = iris_hfi_queue_cmd_write_locked(&b->core, packet, sizeof(packet));
+		mutex_unlock(&b->core.lock);
+	}
+	mutex_unlock(&s->lock);
+	if (ret)
+		iris_sc_async_fault(inst, ret);
+	return ret;
 }
 
 int iris_sc_async_last(struct iris_inst *inst)
 {
- struct sc8180x_boot *b=container_of(inst->core,struct sc8180x_boot,core);
- unsigned long flags;int ready;
- spin_lock_irqsave(&b->pipe_lock,flags);
- ready=sc_pipe_last_ready(&b->pipe);
- if(ready){b->pipe.last=1;b->eos_completed++;}
- spin_unlock_irqrestore(&b->pipe_lock,flags);
- return ready;
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	unsigned long flags;
+	int ready;
+
+	if (!s)
+		return 0;
+	spin_lock_irqsave(&s->pipe_lock, flags);
+	ready = sc_pipe_last_ready(&s->pipe);
+	if (ready) {
+		s->pipe.last = 1;
+		s->eos_completed++;
+		b->eos_completed++;
+	}
+	spin_unlock_irqrestore(&s->pipe_lock, flags);
+	return ready;
 }

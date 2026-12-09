@@ -16,7 +16,7 @@
 #define SC_PIPE_LIMIT SC_SESSION_FRAME_MAX
 struct sc_pipe_entry {
  unsigned long long stamp;
- unsigned int token, slot, kind;
+ unsigned int token, slot, kind, frame_w, frame_h;
  unsigned char ack, ready, delivered, hidden_subframes;
 };
 struct sc_pipe {
@@ -89,15 +89,21 @@ static inline int sc_pipe_drop_frame(struct sc_pipe *p, unsigned int token)
  }
  return 0;
 }
-static inline int sc_pipe_output(struct sc_pipe *p,unsigned int token,unsigned int slot,unsigned int kind)
+static inline int sc_pipe_output_rect(struct sc_pipe *p, unsigned int token,
+				      unsigned int slot, unsigned int kind,
+				      unsigned int frame_w, unsigned int frame_h)
 {
  struct sc_pipe_entry *e=sc_pipe_find(p,token);
  if(!e || e->ready || e->delivered || slot>=SC_PIPE_CREDITS ||
     p->queued==SC_PIPE_CREDITS || (p->slots&(1u<<slot)) ||
     (kind!=1 && kind!=2 && kind!=4 && kind!=8))return -EPROTO;
- e->slot=slot;e->kind=kind;e->ready=1;p->slots|=1u<<slot;
+ e->slot=slot;e->kind=kind;e->frame_w=frame_w;e->frame_h=frame_h;e->ready=1;p->slots|=1u<<slot;
  p->queue[p->tail]=(unsigned int)(e-p->entry);
  p->tail=(p->tail+1)%SC_PIPE_CREDITS;p->queued++;p->received++;return 0;
+}
+static inline int sc_pipe_output(struct sc_pipe *p,unsigned int token,unsigned int slot,unsigned int kind)
+{
+ return sc_pipe_output_rect(p, token, slot, kind, 0, 0);
 }
 static inline int sc_pipe_take(struct sc_pipe *p,struct sc_pipe_entry *out)
 {

@@ -95,9 +95,16 @@ struct iris_fmt {
  */
 
 #include "iris_sc8180x_import.h"
+#include <linux/rwsem.h>
 struct dma_buf;
+struct sc8180x_session;
 
 struct iris_inst {
+ struct sc8180x_session *sc_session;
+ struct vb2_v4l2_buffer *sc_drc_src_buf;
+ struct rw_semaphore sc_handoff_rwsem;
+ struct sc_decode_format sc_hfi_format;
+ u32 sc_req_output[2], sc_req_internal[5], sc_req_count[2];
  struct dma_buf *sc_import_output2[SC_IMPORT_COUNT];
  bool sc_output2_handoff;
  bool sc_output2_export;
