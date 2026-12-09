@@ -9,6 +9,8 @@
 
 #include "iris_core.h"
 #include "iris_hfi_queue.h"
+#include "iris_sc8180x_pool.h"
+#include "iris_sc8180x_frame.h"
 #include "iris_vpu_common.h"
 
 static u32 iris_hfi_queue_table_size(struct iris_core *core)
@@ -42,16 +44,26 @@ static u32 iris_hfi_queue_alloc_size(struct iris_core *core)
 static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u32 packet_size)
 {
 	struct iris_hfi_queue_header *queue = qinfo->qhdr;
-	u32 write_idx = queue->write_idx * sizeof(u32);
-	u32 read_idx = queue->read_idx * sizeof(u32);
+	u32 write_idx = READ_ONCE(queue->write_idx);
+	u32 read_idx = READ_ONCE(queue->read_idx);
 	u32 empty_space, new_write_idx, residue;
 	u32 *write_ptr;
 
+	if (!qinfo->capacity || qinfo->capacity % 4 ||
+	    read_idx >= qinfo->capacity / 4 ||
+	    write_idx >= qinfo->capacity / 4 ||
+	    packet_size < 8 || packet_size % 4 || packet_size >= qinfo->capacity ||
+	    *(u32 *)packet != packet_size)
+		return -EPROTO;
+
+	write_idx *= sizeof(u32);
+	read_idx *= sizeof(u32);
+	dma_rmb();
 	if (write_idx < read_idx)
 		empty_space = read_idx - write_idx;
 	else
-		empty_space = IFACEQ_QUEUE_SIZE - (write_idx -  read_idx);
-	if (empty_space < packet_size)
+		empty_space = qinfo->capacity - (write_idx -  read_idx);
+	if (empty_space <= packet_size)
 		return -ENOSPC;
 
 	queue->tx_req =  0;
@@ -61,13 +73,13 @@ static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u
 
 	if (write_ptr < (u32 *)qinfo->kernel_vaddr ||
 	    write_ptr > (u32 *)(qinfo->kernel_vaddr +
-	    IFACEQ_QUEUE_SIZE))
+	    qinfo->capacity))
 		return -EINVAL;
 
-	if (new_write_idx < IFACEQ_QUEUE_SIZE) {
+	if (new_write_idx < qinfo->capacity) {
 		memcpy(write_ptr, packet, packet_size);
 	} else {
-		residue = new_write_idx - IFACEQ_QUEUE_SIZE;
+		residue = new_write_idx - qinfo->capacity;
 		memcpy(write_ptr, packet, (packet_size - residue));
 		memcpy(qinfo->kernel_vaddr,
 		       packet + (packet_size - residue), residue);
@@ -87,12 +99,20 @@ static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u
 static int iris_hfi_queue_read(struct iris_iface_q_info *qinfo, void *packet)
 {
 	struct iris_hfi_queue_header *queue = qinfo->qhdr;
-	u32 write_idx = queue->write_idx * sizeof(u32);
-	u32 read_idx = queue->read_idx * sizeof(u32);
+	u32 write_idx = READ_ONCE(queue->write_idx);
+	u32 read_idx = READ_ONCE(queue->read_idx);
 	u32 packet_size, receive_request = 0;
 	u32 new_read_idx, residue;
 	u32 *read_ptr;
 	int ret = 0;
+
+	if (!qinfo->capacity || qinfo->capacity % 4 ||
+	    read_idx >= qinfo->capacity / 4 ||
+	    write_idx >= qinfo->capacity / 4)
+		return -EPROTO;
+	write_idx *= sizeof(u32);
+	read_idx *= sizeof(u32);
+	dma_rmb();
 
 	if (queue->queue_type == IFACEQ_MSGQ_ID)
 		receive_request = 1;
@@ -107,19 +127,21 @@ static int iris_hfi_queue_read(struct iris_iface_q_info *qinfo, void *packet)
 	read_ptr = qinfo->kernel_vaddr + read_idx;
 	if (read_ptr < (u32 *)qinfo->kernel_vaddr ||
 	    read_ptr > (u32 *)(qinfo->kernel_vaddr +
-	    IFACEQ_QUEUE_SIZE - sizeof(*read_ptr)))
+	    qinfo->capacity - sizeof(*read_ptr)))
 		return -ENODATA;
 
 	packet_size = *read_ptr;
-	if (!packet_size)
-		return -EINVAL;
+	if (packet_size < 8 || packet_size % 4 || packet_size > IFACEQ_CORE_PKT_SIZE ||
+	    packet_size > (write_idx >= read_idx ? write_idx - read_idx :
+			 qinfo->capacity - read_idx + write_idx))
+		return -EPROTO;
 
 	new_read_idx = read_idx + packet_size;
 	if (packet_size <= IFACEQ_CORE_PKT_SIZE) {
-		if (new_read_idx < IFACEQ_QUEUE_SIZE) {
+		if (new_read_idx < qinfo->capacity) {
 			memcpy(packet, read_ptr, packet_size);
 		} else {
-			residue = new_read_idx - IFACEQ_QUEUE_SIZE;
+			residue = new_read_idx - qinfo->capacity;
 			memcpy(packet, read_ptr, (packet_size - residue));
 			memcpy((packet + (packet_size - residue)),
 			       qinfo->kernel_vaddr, residue);
@@ -132,23 +154,125 @@ static int iris_hfi_queue_read(struct iris_iface_q_info *qinfo, void *packet)
 
 	queue->rx_req = receive_request;
 
-	queue->read_idx = new_read_idx / sizeof(u32);
+	/* Finish payload reads before returning these slots to firmware. */
+	mb();
+	WRITE_ONCE(queue->read_idx, new_read_idx / sizeof(u32));
 	/* Ensure qhdr is updated in main memory */
 	mb();
 
 	return ret;
 }
 
-int iris_hfi_queue_cmd_write_locked(struct iris_core *core, void *pkt, u32 pkt_size)
+static bool iris_sc_allow_cmd(struct iris_core *core, u32 *words, u32 pkt_size)
+{
+	u32 ptype;
+
+	if (pkt_size == 12 && words[1] == 0x10001 && !completion_done(&core->core_init_done))
+		return true;
+	if (core->sc8180x_reorder)
+		return sc_async_command(words,pkt_size,&core->sc_format,core->sc_req_output,core->sc_req_internal,core->sc_req_count);
+	if (core->sc8180x_flexible)
+		return sc_next_command(words,pkt_size,&core->sc_format,core->sc_req_output,core->sc_req_internal,core->sc_req_count);
+	if (!core->sc8180x_v4l2_sessions)
+		return false;
+	if ((pkt_size == 20 && words[1] == 0x10007) || (pkt_size == 12 && words[1] == 0x10008))
+		return true;
+	if (core->sc8180x_buffer_query && pkt_size == 20 && words[1] == 0x211009 &&
+	    words[3] == 1 && words[4] == 0x202001)
+		return true;
+	if (core->sc8180x_load_resources && pkt_size == 12 && words[1] == 0x211001)
+		return true;
+	if (core->sc8180x_release_resources && pkt_size == 12 && words[1] == 0x21100c)
+		return true;
+	if (core->sc8180x_session_start && pkt_size == 12 && words[1] == 0x211002)
+		return true;
+	if (core->sc8180x_session_stop && pkt_size == 12 && words[1] == 0x211003)
+		return true;
+	if (core->sc8180x_internal_buffers && pkt_size == 36 && words[1] == 0x11002 &&
+	    words[5] == 0 && words[6] == words[4] && words[7] == 1 &&
+	    ((words[3] == 5 && words[4] == 147456) ||
+	     (words[3] == 6 && words[4] == 4147200) ||
+	     (words[3] == 7 && words[4] == 8411904)) &&
+	    words[8] >= 0x25800000 && words[8] < 0xdf000000)
+		return true;
+	if (core->sc8180x_output_buffers && pkt_size == 40 && words[1] == 0x11002 &&
+	    words[5] == 0 && words[6] == words[4] && words[7] == 1 && words[9] == 0 &&
+	    ((words[3] == 2 && words[4] == 1445888) ||
+	     (words[3] == 3 && words[4] == 1413120)) &&
+	    words[8] >= 0x25800000 && words[8] < 0xdf000000)
+		return true;
+	if (core->sc8180x_fill_buffers && pkt_size == 44 && words[1] == 0x211005 &&
+	    words[4] == 0 && words[6] == 0 && words[9] == 0 && words[10] == 0 &&
+	    ((words[3] == 0 && words[5] == 1445888 && words[7] >= 32 &&
+	      words[7] - 32 < (core->sc8180x_fill_pool ? SC_POOL_MAX : 1u)) ||
+	     (words[3] == 1 && words[5] == 1413120 &&
+	      sc_pool_output_tag_valid(words[7], SC_POOL_MODE(core)) &&
+	      sc_pool_output_slot(words[7], SC_POOL_MODE(core)) <
+		(core->sc8180x_fill_pool ? SC_POOL_MAX : 1u))) &&
+	    words[8] >= 0x25800000 && words[8] < 0xdf000000)
+		return true;
+	if (core->sc8180x_decode_test) {
+		if (core->sc8180x_eos_test && !core->sc8180x_host_drain && pkt_size == 60 && words[1] == 0x211004 &&
+		    !words[3] && !words[4] && words[5] == 1 && !words[6] && !words[7] &&
+		    !words[8] && words[9] == SC_FRAME_EOS_ALLOC(core) && !words[10] && !words[11] &&
+		    (core->sc8180x_iris1_eos ?
+		     (core->sc8180x_zero_alloc_eos && words[12] == SC_FRAME_EOS_DUMMY_ADDR) :
+		     (words[12] >= 0x25800000 && words[12] <= 0xdf000000 - SC_FRAME_INPUT_SIZE)) &&
+		    !words[13] && !words[14])
+			return true;
+		if (pkt_size == 60 && words[1] == 0x211004 && !words[3] && !words[4] &&
+		    !words[5] && !words[6] && !words[7] && !words[8] &&
+		    words[9] == SC_FRAME_INPUT_SIZE &&
+		    (words[10] == SC_FRAME_CODED_SIZE ||
+		     (core->sc8180x_motion && words[10] && words[10] <= SC_FRAME_INPUT_SIZE)) &&
+		    !words[11] && words[12] >= 0x25800000 &&
+		    words[12] <= 0xdf000000 - SC_FRAME_INPUT_SIZE && !words[13] && !words[14])
+			return true;
+		if (pkt_size == 12 && words[1] == 0x21100d)
+			return true;
+		if (pkt_size >= 24 && words[1] == 0x11001 && words[3] == 1) {
+			if (pkt_size == 24 && words[4] == 0x2002 && words[5] == 1)
+				return true;
+			if (pkt_size == 32 && words[4] == 0x201001 &&
+			    ((words[5] == 1 && words[6] == 4 && words[7] == 4) ||
+			     ((words[5] == 2 || words[5] == 3) && words[6] == 18 && words[7] == 18)))
+				return true;
+			if (pkt_size == 28 && words[4] == 0x20100c &&
+			    ((words[5] == 2 && words[6] == 1445888) ||
+			     (words[5] == 3 && words[6] == 1413120)))
+				return true;
+		}
+	}
+	if (!core->sc8180x_session_config || words[1] != 0x11001 || pkt_size < 20 || words[3] != 1)
+		return false;
+	ptype = words[4];
+	if (ptype == 0x1001)
+		return pkt_size == 32;
+	if (ptype == 0x1003 || ptype == 0x1003001)
+		return pkt_size == 28;
+	return ptype == 0x201002 && pkt_size == 60;
+}
+
+static int iris_hfi_queue_cmd_commit_locked(struct iris_core *core, void *pkt, u32 pkt_size,
+					    bool doorbell)
 {
 	struct iris_iface_q_info *q_info = &core->command_queue;
 	struct iris_hfi_queue_header *qhdr = q_info->qhdr;
 	u32 *words = pkt;
+	u32 before;
+
+	if (pkt_size < 8)
+		return -EINVAL;
+	if (core->sc8180x_host_buffers && !iris_sc_allow_cmd(core, words, pkt_size))
+		return -EOPNOTSUPP;
 
 	if (core->state == IRIS_CORE_ERROR || core->state == IRIS_CORE_DEINIT)
 		return -EINVAL;
 
+	before = qhdr ? READ_ONCE(qhdr->write_idx) : 0;
 	if (!iris_hfi_queue_write(q_info, pkt, pkt_size)) {
+		if (core->sc8180x_long_stream && READ_ONCE(qhdr->write_idx) < before)
+			core->sc_cmd_wraps++;
 		dev_dbg(core->dev,
 			 "HFI cmd: bytes=%u words=%#x,%#x,%#x,%#x,%#x; q status=%#x start=%#x type=%#x size=%u rx_req=%u tx_req=%u r=%u w=%u\n",
 			 pkt_size, words[0], words[1],
@@ -159,13 +283,24 @@ int iris_hfi_queue_cmd_write_locked(struct iris_core *core, void *pkt, u32 pkt_s
 			 ((u32)qhdr->header_type << 16) | qhdr->queue_type,
 			 qhdr->q_size, qhdr->rx_req, qhdr->tx_req,
 			 qhdr->read_idx, qhdr->write_idx);
-		iris_vpu_raise_interrupt(core);
+		if (doorbell)
+			iris_vpu_raise_interrupt(core);
 	} else {
 		dev_err(core->dev, "queue full\n");
 		return -ENODATA;
 	}
 
 	return 0;
+}
+
+int iris_hfi_queue_cmd_write_locked(struct iris_core *core, void *pkt, u32 pkt_size)
+{
+	return iris_hfi_queue_cmd_commit_locked(core, pkt, pkt_size, true);
+}
+
+int iris_hfi_queue_cmd_enqueue_locked(struct iris_core *core, void *pkt, u32 pkt_size)
+{
+	return iris_hfi_queue_cmd_commit_locked(core, pkt, pkt_size, false);
 }
 
 int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
@@ -198,6 +333,7 @@ int iris_hfi_queue_msg_read(struct iris_core *core, void *pkt)
 {
 	struct iris_iface_q_info *q_info = &core->message_queue;
 	int ret = 0;
+	u32 before;
 
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_INIT) {
@@ -205,10 +341,12 @@ int iris_hfi_queue_msg_read(struct iris_core *core, void *pkt)
 		goto unlock;
 	}
 
-	if (iris_hfi_queue_read(q_info, pkt)) {
-		ret = -ENODATA;
+	before = q_info->qhdr ? READ_ONCE(q_info->qhdr->read_idx) : 0;
+	ret = iris_hfi_queue_read(q_info, pkt);
+	if (ret)
 		goto unlock;
-	}
+	if (core->sc8180x_long_stream && READ_ONCE(q_info->qhdr->read_idx) < before)
+		core->sc_msg_wraps++;
 
 unlock:
 	mutex_unlock(&core->lock);
@@ -227,10 +365,9 @@ int iris_hfi_queue_dbg_read(struct iris_core *core, void *pkt)
 		goto unlock;
 	}
 
-	if (iris_hfi_queue_read(q_info, pkt)) {
-		ret = -ENODATA;
+	ret = iris_hfi_queue_read(q_info, pkt);
+	if (ret)
 		goto unlock;
-	}
 
 unlock:
 	mutex_unlock(&core->lock);
@@ -273,6 +410,7 @@ iris_hfi_queue_init(struct iris_core *core, u32 queue_id, struct iris_iface_q_in
 	u32 offset = iris_hfi_queue_table_size(core) +
 		     (queue_id * IFACEQ_QUEUE_SIZE);
 
+	iface_q->capacity = IFACEQ_QUEUE_SIZE;
 	iface_q->device_addr = core->iface_q_table_daddr + offset;
 	iface_q->kernel_vaddr =
 			(void *)((char *)core->iface_q_table_vaddr + offset);

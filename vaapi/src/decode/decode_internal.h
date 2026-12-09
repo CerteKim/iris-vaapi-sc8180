@@ -48,6 +48,7 @@ struct vpu_surface {
 	int exported;		/* backing has been exported to a DRM client */
 	int initialized;	/* backing has decoded or neutral-black pixels */
 	int own_layout;		/* visible rectangle copied into surface layout */
+	int present_write_failed; /* Stage100: an uncertain generation cannot be reused */
 	int write_started;	/* DMA_BUF_SYNC write access spans async decode */
 	uint64_t fence_token;	/* pending kernel reservation fence, or zero */
 	uint64_t generation;	/* render-target reuse generation */
@@ -59,6 +60,8 @@ struct vpu_surface {
 /* Display-level registry: surfaces may outlive the engine that decodes into
  * them (Chrome destroys contexts on navigation while pool surfaces drain). */
 struct vpu_surfaces {
+ pthread_mutex_t owner_mutex;
+	int render_fd;
 	struct vpu_surface s[VPU_MAX_SURFACES];
 	int n;
 	struct vpu_vk_copy *vk_copy;
@@ -74,6 +77,10 @@ struct vpu_surfaces {
 };
 
 struct vpu_decode_ctx {
+ pthread_mutex_t lifetime_mutex;
+ pthread_cond_t lifetime_changed;
+ unsigned int sync_refs;
+ int destroying;
 	pthread_mutex_t mutex;
 	struct vpu_platform_session *session;
 	struct vpu_codec *codec_adapter;
@@ -180,6 +187,9 @@ uint64_t vpu_monotonic_ns(void);
 unsigned int surface_pitch(unsigned int width, unsigned int fourcc);
 int surface_finish_write(struct vpu_platform_session *session,
 			 struct vpu_surface *s);
+int surface_begin_present_write(struct vpu_platform_session *session,
+                                struct vpu_surface *s);
+int surface_cancel_write(struct vpu_platform_session *session, struct vpu_surface *s);
 void surface_begin_write(struct vpu_platform_session *session,
 			 struct vpu_surface *s, uint64_t token);
 void surface_begin_device_write(struct vpu_platform_session *session,

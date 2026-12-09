@@ -20,6 +20,10 @@
 #include "iris_vb2.h"
 #include "iris_vpu_buffer.h"
 #include "iris_platform_common.h"
+#include "iris_sc8180x.h"
+#include "iris_sc8180x_boot.h"
+#include "iris_sc8180x_async.h"
+#include "iris_sc8180x_pool.h"
 
 #define IRIS_DRV_NAME "iris_driver"
 #define IRIS_BUS_NAME "platform:iris_icc"
@@ -36,119 +40,7 @@ static inline struct iris_inst *iris_get_inst(struct file *filp, void *fh)
 	return container_of(filp->private_data, struct iris_inst, fh);
 }
 
-struct iris_surface_fence {
-	struct dma_fence base;
-	spinlock_t lock; /* protects dma_fence signaling state */
-	struct list_head list;
-	u64 token;
-};
-
-static const char *iris_surface_fence_get_name(struct dma_fence *fence)
-{
-	return "qcom-iris-cpu-copy";
-}
-
-static void iris_surface_fence_release(struct dma_fence *fence)
-{
-	struct iris_surface_fence *surface_fence =
-		container_of(fence, struct iris_surface_fence, base);
-
-	kfree(surface_fence);
-}
-
-static const struct dma_fence_ops iris_surface_fence_ops = {
-	.get_driver_name = iris_surface_fence_get_name,
-	.get_timeline_name = iris_surface_fence_get_name,
-	.release = iris_surface_fence_release,
-};
-
-static void iris_surface_fence_complete(struct iris_surface_fence *surface_fence)
-{
-	bool cookie;
-
-	cookie = dma_fence_begin_signalling();
-	dma_fence_signal(&surface_fence->base);
-	dma_fence_end_signalling(cookie);
-	dma_fence_put(&surface_fence->base);
-}
-
-static int iris_surface_fence_attach(struct iris_inst *inst,
-				     const struct iris_surface_fence_cmd *cmd)
-{
-	struct iris_surface_fence *surface_fence, *pending;
-	struct dma_buf *dmabuf;
-	int ret;
-
-	if (cmd->dmabuf_fd < 0 || !cmd->token)
-		return -EINVAL;
-
-	list_for_each_entry(pending, &inst->surface_fences, list)
-		if (pending->token == cmd->token)
-			return -EEXIST;
-
-	dmabuf = dma_buf_get(cmd->dmabuf_fd);
-	if (IS_ERR(dmabuf))
-		return PTR_ERR(dmabuf);
-
-	surface_fence = kzalloc(sizeof(*surface_fence), GFP_KERNEL);
-	if (!surface_fence) {
-		ret = -ENOMEM;
-		goto put_dmabuf;
-	}
-
-	spin_lock_init(&surface_fence->lock);
-	surface_fence->token = cmd->token;
-	dma_fence_init(&surface_fence->base, &iris_surface_fence_ops,
-		       &surface_fence->lock, inst->surface_fence_context,
-		       ++inst->surface_fence_seqno);
-
-	ret = dma_resv_lock_interruptible(dmabuf->resv, NULL);
-	if (ret)
-		goto put_fence;
-	ret = dma_resv_reserve_fences(dmabuf->resv, 1);
-	if (!ret)
-		dma_resv_add_fence(dmabuf->resv, &surface_fence->base,
-				   DMA_RESV_USAGE_WRITE);
-	dma_resv_unlock(dmabuf->resv);
-	if (ret)
-		goto put_fence;
-
-	list_add_tail(&surface_fence->list, &inst->surface_fences);
-	dma_buf_put(dmabuf);
-	return 0;
-
-put_fence:
-	dma_fence_put(&surface_fence->base);
-put_dmabuf:
-	dma_buf_put(dmabuf);
-	return ret;
-}
-
-static int iris_surface_fence_signal(struct iris_inst *inst, u64 token)
-{
-	struct iris_surface_fence *surface_fence;
-
-	list_for_each_entry(surface_fence, &inst->surface_fences, list) {
-		if (surface_fence->token != token)
-			continue;
-		list_del(&surface_fence->list);
-		iris_surface_fence_complete(surface_fence);
-		return 0;
-	}
-
-	return -ENOENT;
-}
-
-static void iris_surface_fence_signal_all(struct iris_inst *inst)
-{
-	struct iris_surface_fence *surface_fence, *next;
-
-	list_for_each_entry_safe(surface_fence, next,
-				 &inst->surface_fences, list) {
-		list_del(&surface_fence->list);
-		iris_surface_fence_complete(surface_fence);
-	}
-}
+#include "iris_sc8180x_present_fence.h"
 
 static long iris_vidioc_default(struct file *file, void *fh, bool valid_prio,
 				unsigned int cmd, void *arg)
@@ -166,7 +58,9 @@ static long iris_vidioc_default(struct file *file, void *fh, bool valid_prio,
 	if (fence_cmd->op == IRIS_SURFACE_FENCE_ATTACH)
 		ret = iris_surface_fence_attach(inst, fence_cmd);
 	else if (fence_cmd->op == IRIS_SURFACE_FENCE_SIGNAL)
-		ret = iris_surface_fence_signal(inst, fence_cmd->token);
+		ret = iris_surface_fence_signal(inst, fence_cmd->token,0);
+ else if(fence_cmd->op==IRIS_SURFACE_FENCE_CANCEL)
+  ret=iris_surface_fence_signal(inst,fence_cmd->token,-ECANCELED);
 	else
 		ret = -EINVAL;
 	mutex_unlock(&inst->lock);
@@ -174,19 +68,19 @@ static long iris_vidioc_default(struct file *file, void *fh, bool valid_prio,
 	return ret;
 }
 
-static void iris_v4l2_fh_init(struct iris_inst *inst)
+static void iris_v4l2_fh_init(struct iris_inst *inst, struct file *filp)
 {
 	if (inst->domain == ENCODER)
 		v4l2_fh_init(&inst->fh, inst->core->vdev_enc);
 	else if (inst->domain == DECODER)
 		v4l2_fh_init(&inst->fh, inst->core->vdev_dec);
 	inst->fh.ctrl_handler = &inst->ctrl_handler;
-	v4l2_fh_add(&inst->fh);
+	v4l2_fh_add(&inst->fh, filp);
 }
 
-static void iris_v4l2_fh_deinit(struct iris_inst *inst)
+static void iris_v4l2_fh_deinit(struct iris_inst *inst, struct file *filp)
 {
-	v4l2_fh_del(&inst->fh);
+	v4l2_fh_del(&inst->fh, filp);
 	inst->fh.ctrl_handler = NULL;
 	v4l2_fh_exit(&inst->fh);
 }
@@ -197,6 +91,8 @@ static void iris_add_session(struct iris_inst *inst)
 
 	mutex_lock(&core->lock);
 	list_add_tail(&inst->list, &core->instances);
+	if (core->sc8180x_host_buffers)
+		core->sc_host_opens++;
 	mutex_unlock(&core->lock);
 }
 
@@ -206,11 +102,42 @@ static void iris_remove_session(struct iris_inst *inst)
 
 	mutex_lock(&core->lock);
 	list_del_init(&inst->list);
+	if (core->sc8180x_host_buffers)
+		core->sc_host_closes++;
 	mutex_unlock(&core->lock);
 }
 
 static void iris_m2m_device_run(void *priv)
 {
+ struct iris_inst *inst = priv;
+ unsigned long flags;
+ bool canceled = false;
+ if (!inst->core->sc8180x_v4l2_bridge)
+  return;
+ spin_lock_irqsave(&inst->sc_frame_lock, flags);
+ if (inst->sc_frame_consumed) {
+  canceled = true;
+ } else {
+  if (!(inst->core->sc8180x_source_change && READ_ONCE(inst->sc_first_ready)))
+   inst->sc_frame_jobs++;
+  if (inst->sc_frame_jobs >= (inst->core->sc8180x_stream_test ? SC_STREAM_LIMIT(inst->core) :
+                            inst->core->sc8180x_recycle_output ? 24u :
+                            inst->core->sc8180x_multi_frame ? 4u : 1u))
+   WRITE_ONCE(inst->sc_frame_consumed, true);
+  schedule_work(&inst->sc_frame_work);
+ }
+ spin_unlock_irqrestore(&inst->sc_frame_lock, flags);
+ if (canceled)
+  v4l2_m2m_job_finish(inst->m2m_dev, inst->m2m_ctx);
+}
+
+static int iris_m2m_job_ready(void *priv)
+{
+ struct iris_inst *inst = priv;
+ if(inst->core->sc8180x_reorder)return 0;
+ return !inst->core->sc8180x_v4l2_bridge ||
+        (!READ_ONCE(inst->sc_frame_consumed) && iris_sc_boot_ready(inst->core) &&
+         (!inst->core->sc8180x_source_change || iris_sc_v4l2_source_ready(inst)));
 }
 
 static void iris_m2m_job_abort(void *priv)
@@ -218,11 +145,16 @@ static void iris_m2m_job_abort(void *priv)
 	struct iris_inst *inst = priv;
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 
+	if (inst->core->sc8180x_v4l2_bridge) {
+		iris_sc_v4l2_cancel_frame(inst);
+		return;
+	}
 	v4l2_m2m_job_finish(inst->m2m_dev, m2m_ctx);
 }
 
 static const struct v4l2_m2m_ops iris_m2m_ops = {
 	.device_run = iris_m2m_device_run,
+	.job_ready = iris_m2m_job_ready,
 	.job_abort = iris_m2m_job_abort,
 };
 
@@ -233,7 +165,7 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	int ret;
 
 	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+	src_vq->io_modes = inst->core->sc8180x_host_buffers ? VB2_MMAP : VB2_MMAP | VB2_DMABUF;
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src_vq->ops = inst->core->iris_vb2_ops;
 	src_vq->mem_ops = &vb2_dma_contig_memops;
@@ -241,13 +173,13 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	src_vq->buf_struct_size = sizeof(struct iris_buffer);
 	src_vq->min_reqbufs_allocation = MIN_BUFFERS;
 	src_vq->dev = inst->core->dev;
-	src_vq->lock = &inst->ctx_q_lock;
+	src_vq->lock = inst->core->sc8180x_host_buffers ? inst->core->vdev_dec->lock : &inst->ctx_q_lock;
 	ret = vb2_queue_init(src_vq);
 	if (ret)
 		return ret;
 
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+	dst_vq->io_modes = inst->core->sc8180x_host_buffers ? VB2_MMAP : VB2_MMAP | VB2_DMABUF;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->ops = inst->core->iris_vb2_ops;
 	dst_vq->mem_ops = &vb2_dma_contig_memops;
@@ -255,7 +187,7 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
 	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;
 	dst_vq->dev = inst->core->dev;
-	dst_vq->lock = &inst->ctx_q_lock;
+	dst_vq->lock = inst->core->sc8180x_host_buffers ? inst->core->vdev_dec->lock : &inst->ctx_q_lock;
 
 	return vb2_queue_init(dst_vq);
 }
@@ -268,7 +200,7 @@ int iris_open(struct file *filp)
 	u32 session_type;
 	int ret;
 
-	if (!READ_ONCE(allow_fw_boot))
+	if (!READ_ONCE(allow_fw_boot) && !core->sc8180x_host_buffers)
 		return -EACCES;
 
 	vdev = video_devdata(filp);
@@ -279,6 +211,8 @@ int iris_open(struct file *filp)
 	else
 		return -EINVAL;
 
+	if (core->sc8180x_host_buffers)
+		goto core_ready;
 	ret = pm_runtime_resume_and_get(core->dev);
 	if (ret < 0)
 		return ret;
@@ -326,15 +260,30 @@ int iris_open(struct file *filp)
 	 * only power-collapse the VPU once no session is open, so keep the
 	 * core busy for the whole lifetime of the instance.
 	 */
+core_ready:
 	inst = core->iris_platform_data->get_instance();
 	if (!inst) {
-		pm_runtime_put_autosuspend(core->dev);
+		if (!core->sc8180x_host_buffers)
+			pm_runtime_put_autosuspend(core->dev);
 		return -ENOMEM;
 	}
 
 	inst->core = core;
+	if (core->sc8180x_v4l2_bridge) {
+		spin_lock_init(&inst->sc_frame_lock);
+		inst->sc_frame_jobs = 0;
+		inst->sc_frame_consumed = false;
+		INIT_WORK(&inst->sc_frame_work, iris_sc_v4l2_frame_work);
+        if(core->sc8180x_reorder)iris_sc_async_init(inst);
+		iris_sc_v4l2_drain_init(inst);
+	}
 	inst->domain = session_type;
 	inst->session_id = hash32_ptr(inst);
+	if (core->sc8180x_v4l2_sessions) {
+		mutex_lock(&core->lock);
+		inst->session_id = ++core->sc_next_session_id;
+		mutex_unlock(&core->lock);
+	}
 	inst->state = IRIS_INST_DEINIT;
 	INIT_LIST_HEAD(&inst->list);
 	INIT_LIST_HEAD(&inst->surface_fences);
@@ -356,7 +305,7 @@ int iris_open(struct file *filp)
 	init_completion(&inst->completion);
 	init_completion(&inst->flush_completion);
 
-	iris_v4l2_fh_init(inst);
+	iris_v4l2_fh_init(inst, filp);
 
 	inst->m2m_dev = v4l2_m2m_init(&iris_m2m_ops);
 	if (IS_ERR_OR_NULL(inst->m2m_dev)) {
@@ -377,10 +326,10 @@ int iris_open(struct file *filp)
 	if (ret)
 		goto fail_m2m_ctx_release;
 
+	iris_sc_v4l2_source_init(inst);
 	iris_add_session(inst);
 
 	inst->fh.m2m_ctx = inst->m2m_ctx;
-	filp->private_data = &inst->fh;
 
 	return 0;
 
@@ -389,11 +338,12 @@ fail_m2m_ctx_release:
 fail_m2m_release:
 	v4l2_m2m_release(inst->m2m_dev);
 fail_v4l2_fh_deinit:
-	iris_v4l2_fh_deinit(inst);
+	iris_v4l2_fh_deinit(inst, filp);
 	mutex_destroy(&inst->ctx_q_lock);
 	mutex_destroy(&inst->lock);
 	kfree(inst);
-	pm_runtime_put_autosuspend(core->dev);
+	if (!core->sc8180x_host_buffers)
+		pm_runtime_put_autosuspend(core->dev);
 
 	return ret;
 }
@@ -442,6 +392,19 @@ int iris_close(struct file *filp)
 {
 	struct iris_inst *inst = iris_get_inst(filp, NULL);
 	struct iris_core *core = inst->core;
+	int sc_ret = 0;
+	if (core->sc8180x_v4l2_bridge)
+		iris_sc_v4l2_cancel_frame(inst);
+	if (core->sc8180x_v4l2_sessions) {
+		/* END while the queues/filehandle still exist, then detach lookup
+		 * and wait out every IRQ user before tearing down host objects.
+		 */
+		mutex_lock(&inst->lock);
+		sc_ret = iris_hfi_session_close(inst);
+		mutex_unlock(&inst->lock);
+		iris_remove_session(inst);
+		iris_sc_v4l2_session_detach(inst);
+	}
 
 	mutex_lock(&inst->lock);
 	iris_surface_fence_signal_all(inst);
@@ -451,15 +414,18 @@ int iris_close(struct file *filp)
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);
 	mutex_lock(&inst->lock);
-	iris_hfi_session_close(inst);
-	iris_v4l2_fh_deinit(inst);
+	if (!core->sc8180x_v4l2_sessions)
+		iris_hfi_session_close(inst);
+	iris_v4l2_fh_deinit(inst, filp);
 	iris_destroy_all_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	iris_destroy_all_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-	iris_remove_session(inst);
+	if (!core->sc8180x_v4l2_sessions)
+		iris_remove_session(inst);
 	mutex_unlock(&inst->lock);
-	iris_run_pending_core_recovery(inst->core);
+	if (!core->sc8180x_host_buffers)
+		iris_run_pending_core_recovery(inst->core);
 	if (inst->domain == DECODER)
 		iris_vdec_inst_deinit(inst);
 	else if (inst->domain == ENCODER)
@@ -468,10 +434,12 @@ int iris_close(struct file *filp)
 	mutex_destroy(&inst->lock);
 	kfree(inst);
 	filp->private_data = NULL;
-	pm_runtime_put_autosuspend(core->dev);
-	iris_pc_schedule(core);
+	if (!core->sc8180x_host_buffers) {
+		pm_runtime_put_autosuspend(core->dev);
+		iris_pc_schedule(core);
+	}
 
-	return 0;
+	return sc_ret;
 }
 
 static int iris_enum_fmt(struct file *filp, void *fh, struct v4l2_fmtdesc *f)
@@ -689,6 +657,23 @@ static int iris_g_selection(struct file *filp, void *fh, struct v4l2_selection *
 	return 0;
 }
 
+/* Initial discovery queries must see the metadata published before the event.
+ * Keep this read-only API gated with the SOURCE_CHANGE bring-up mode.
+ */
+static int iris_sc_g_selection(struct file *filp, void *fh, struct v4l2_selection *s)
+{
+	struct iris_inst *inst = iris_get_inst(filp, NULL);
+	int ret;
+
+	if (!inst->core->sc8180x_source_change)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&inst->lock);
+	ret = inst->sc_source_seen ? iris_g_selection(filp, fh, s) : -EAGAIN;
+	mutex_unlock(&inst->lock);
+	return ret;
+}
+
 static int iris_s_selection(struct file *filp, void *fh, struct v4l2_selection *s)
 {
 	struct iris_inst *inst = iris_get_inst(filp, NULL);
@@ -844,7 +829,7 @@ static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_dec = {
 	.vidioc_create_bufs             = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_prepare_buf             = v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_expbuf                  = v4l2_m2m_ioctl_expbuf,
-	.vidioc_qbuf                    = v4l2_m2m_ioctl_qbuf,
+	.vidioc_qbuf                    = iris_sc_v4l2_queued_qbuf,
 	.vidioc_dqbuf                   = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_remove_bufs             = v4l2_m2m_ioctl_remove_bufs,
 	.vidioc_querycap                = iris_querycap,
@@ -857,6 +842,113 @@ static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_dec = {
 	.vidioc_decoder_cmd             = iris_dec_cmd,
 	.vidioc_default                 = iris_vidioc_default,
 };
+
+/* The STREAMING capability is required by V4L2 to expose REQBUFS/QUERYBUF.
+ * Stage58/59 expose allocation only: no QBUF, stream or decoder cmd.
+ */
+static const struct v4l2_ioctl_ops iris_host_ioctl_ops = {
+	.vidioc_querycap = iris_querycap,
+	.vidioc_enum_fmt_vid_cap = iris_enum_fmt,
+	.vidioc_enum_fmt_vid_out = iris_enum_fmt,
+	.vidioc_try_fmt_vid_cap_mplane = iris_try_fmt_vid_mplane,
+	.vidioc_try_fmt_vid_out_mplane = iris_try_fmt_vid_mplane,
+	.vidioc_s_fmt_vid_cap_mplane = iris_s_fmt_vid_mplane,
+	.vidioc_s_fmt_vid_out_mplane = iris_s_fmt_vid_mplane,
+	.vidioc_g_fmt_vid_cap_mplane = iris_g_fmt_vid_mplane,
+	.vidioc_g_fmt_vid_out_mplane = iris_g_fmt_vid_mplane,
+	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
+	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+};
+
+static int iris_sc_reqbufs(struct file *file, void *fh,
+			   struct v4l2_requestbuffers *req)
+{
+	struct iris_inst *inst = iris_get_inst(file, fh);
+	struct iris_core *core = inst->core;
+	bool release = !req->count;
+	unsigned long flags;
+	int ret;
+
+	/* Device enumeration only opens the node and queries capabilities. */
+	if (!release) {
+		ret = iris_sc8180x_boot_if_needed(core);
+		if (ret)
+			return ret;
+	}
+	ret = v4l2_m2m_ioctl_reqbufs(file, fh, req);
+	if (ret || !release || !core->sc8180x_reorder ||
+	    !READ_ONCE(inst->hfi_session_opened) ||
+	    vb2_is_busy(v4l2_m2m_get_src_vq(inst->m2m_ctx)) ||
+	    vb2_is_busy(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
+		return ret;
+
+	/* Both queues are gone. CAPTURE-only reconfiguration leaves OUTPUT
+	 * allocated and keeps the current firmware session.
+	 */
+	iris_sc_v4l2_cancel_frame(inst);
+	mutex_lock(&inst->lock);
+	ret = iris_hfi_session_close(inst);
+	if (!ret)
+		iris_surface_fence_signal_all(inst);
+	mutex_unlock(&inst->lock);
+	if (ret)
+		return ret;
+
+	iris_sc_v4l2_session_detach(inst);
+	/* Detach waits for the last IRQ user before changing the lookup ID. */
+	mutex_lock(&core->lock);
+	inst->session_id = ++core->sc_next_session_id;
+	mutex_unlock(&core->lock);
+
+	mutex_lock(&inst->lock);
+	inst->sc_drain_requested = false;
+	inst->sc_drain_finished = false;
+	inst->sc_drain_target = 0;
+	inst->sc_source_queued = 0;
+	inst->sc_frames_returned = 0;
+	inst->sc_async_eos_deadline = 0;
+	inst->sc_source_seen = false;
+	inst->sequence_out = 0;
+	inst->sequence_cap = 0;
+	v4l2_m2m_clear_state(inst->m2m_ctx);
+	spin_lock_irqsave(&inst->sc_frame_lock, flags);
+	WRITE_ONCE(inst->sc_drain_canceled, false);
+	spin_unlock_irqrestore(&inst->sc_frame_lock, flags);
+	mutex_unlock(&inst->lock);
+	return 0;
+}
+
+/* Stage60 adds host QBUF/STREAMON/OFF. Stage81 gates bounded drain/EOS
+ * callbacks; CREATE_BUFS and EXPBUF stay closed.
+ */
+static const struct v4l2_ioctl_ops iris_host_streaming_ioctl_ops = {
+ .vidioc_default = iris_vidioc_default,
+	.vidioc_g_selection = iris_sc_g_selection,
+	.vidioc_try_decoder_cmd = iris_sc_v4l2_try_decoder_cmd,
+	.vidioc_decoder_cmd = iris_sc_v4l2_decoder_cmd,
+	.vidioc_subscribe_event = iris_sc_v4l2_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+	.vidioc_querycap = iris_querycap,
+	.vidioc_enum_fmt_vid_cap = iris_enum_fmt,
+	.vidioc_enum_fmt_vid_out = iris_enum_fmt,
+	.vidioc_try_fmt_vid_cap_mplane = iris_try_fmt_vid_mplane,
+	.vidioc_try_fmt_vid_out_mplane = iris_try_fmt_vid_mplane,
+	.vidioc_s_fmt_vid_cap_mplane = iris_s_fmt_vid_mplane,
+	.vidioc_s_fmt_vid_out_mplane = iris_s_fmt_vid_mplane,
+	.vidioc_g_fmt_vid_cap_mplane = iris_g_fmt_vid_mplane,
+	.vidioc_g_fmt_vid_out_mplane = iris_g_fmt_vid_mplane,
+	.vidioc_reqbufs = iris_sc_reqbufs,
+	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+	.vidioc_qbuf = iris_sc_v4l2_queued_qbuf,
+	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_streamon = iris_sc_async_streamon,
+	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+};
+
+const struct v4l2_ioctl_ops *iris_host_buffer_ioctl_ops(bool host_streaming)
+{
+	return host_streaming ? &iris_host_streaming_ioctl_ops : &iris_host_ioctl_ops;
+}
 
 static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_enc = {
 	.vidioc_enum_fmt_vid_cap        = iris_enum_fmt,
@@ -883,7 +975,7 @@ static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_enc = {
 	.vidioc_create_bufs             = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_prepare_buf             = v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_expbuf                  = v4l2_m2m_ioctl_expbuf,
-	.vidioc_qbuf                    = v4l2_m2m_ioctl_qbuf,
+	.vidioc_qbuf                    = iris_sc_v4l2_queued_qbuf,
 	.vidioc_dqbuf                   = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_remove_bufs             = v4l2_m2m_ioctl_remove_bufs,
 	.vidioc_try_encoder_cmd         = v4l2_m2m_ioctl_try_encoder_cmd,

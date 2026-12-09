@@ -6,6 +6,7 @@
 
 #include "codec/codec_internal.h"
 #include "h264_params.h"
+#include "sc8180x_bringup.h"
 
 #define H264_MAX_SLICES 128
 
@@ -34,6 +35,8 @@ struct h264_codec {
 	int pps_refs_l1;
 	int cur_field_pic;
 	int last_field_pic;
+	int sc_have_poc;
+	int32_t sc_last_poc;
 };
 
 static int h264_supports_profile(VAProfile profile)
@@ -55,6 +58,7 @@ static void h264_reset_session(void *private)
 	codec->last_pps_length = 0;
 	codec->pps_refs_l0 = -1;
 	codec->pps_refs_l1 = -1;
+	codec->sc_have_poc = 0;
 }
 
 static void h264_begin_picture(void *private)
@@ -194,6 +198,7 @@ static int h264_update_pps_defaults(struct h264_codec *codec)
 {
 	size_t offset = 0;
 	unsigned int slice_index = 0;
+ int inferred_l0=-1,inferred_l1=-1;
 
 	while (offset + 3 < codec->slice_length) {
 		int prefix = vpu_codec_has_start_code(codec->slice_data + offset,
@@ -201,6 +206,7 @@ static int h264_update_pps_defaults(struct h264_codec *codec)
 		size_t start;
 		size_t end;
 		int mask;
+  unsigned int parsed_mb,parsed_type;
 		const VASliceParameterBufferH264 *slice;
 
 		if (!prefix) {
@@ -215,26 +221,35 @@ static int h264_update_pps_defaults(struct h264_codec *codec)
 			end++;
 		if (end <= start || (codec->slice_data[start] & 0x1f) < 1 ||
 		    (codec->slice_data[start] & 0x1f) > 5) {
+			if (vpu_sc8180x_flexible() && end > start &&
+			    ((codec->slice_data[start] & 0x1f) == 7 ||
+			     (codec->slice_data[start] & 0x1f) == 8))
+				return -ENOTSUP;
 			offset = end;
 			continue;
 		}
 		if (slice_index >= codec->slice_count)
 			return -EINVAL;
 		slice = &codec->slices[slice_index++];
-		mask = h264_slice_default_ref_mask(codec->slice_data + start,
-						  end - start,
-						  &codec->picture);
+		mask = h264_slice_default_ref_mask_info(codec->slice_data + start,
+   end-start,&codec->picture,&parsed_mb,&parsed_type);
 		if (mask < 0)
 			return mask;
-		if (mask & 1)
-			codec->pps_refs_l0 =
-				slice->num_ref_idx_l0_active_minus1;
-		if (mask & 2)
-			codec->pps_refs_l1 =
-				slice->num_ref_idx_l1_active_minus1;
+  if(vpu_sc8180x_bringup() && (parsed_mb!=slice->first_mb_in_slice || parsed_type%5!=slice->slice_type%5))return -EINVAL;
+		if (mask & 1) {
+   if (inferred_l0>=0 && inferred_l0!=slice->num_ref_idx_l0_active_minus1)return -ENOTSUP;
+   inferred_l0=slice->num_ref_idx_l0_active_minus1;
+  }
+		if (mask & 2) {
+   if (inferred_l1>=0 && inferred_l1!=slice->num_ref_idx_l1_active_minus1)return -ENOTSUP;
+   inferred_l1=slice->num_ref_idx_l1_active_minus1;
+  }
 		offset = end;
 	}
-	return slice_index == codec->slice_count ? 0 : -EINVAL;
+	if(slice_index!=codec->slice_count)return -EINVAL;
+ if(inferred_l0>=0)codec->pps_refs_l0=inferred_l0;
+ if(inferred_l1>=0)codec->pps_refs_l1=inferred_l1;
+ return 0;
 }
 
 static int h264_reserve_access_unit(struct h264_codec *codec, size_t capacity)
@@ -263,8 +278,37 @@ static int h264_build_access_unit(void *private,
 	int bytes;
 	int ret;
 
+	if (vpu_sc8180x_bringup()) {
+		if (!h264_sc_picture_supported(&codec->picture, codec->profile,
+					       codec->width, codec->height) ||
+		    (!vpu_sc8180x_flexible() && codec->slice_count != 1) ||
+                    !codec->slice_count || codec->slice_count > H264_MAX_SLICES)
+			return -ENOTSUP;
+		for (size_t i = 0; i < codec->slice_count; i++)
+			/* Weighted prediction may duplicate a DPB picture in L0.
+			 * Bound VA's list separately from the four-picture DPB. */
+			if ((codec->slices[i].slice_type % 5 != 0 &&
+			     codec->slices[i].slice_type % 5 != 2 &&
+                     !(vpu_sc8180x_reorder() && codec->profile!=VAProfileH264ConstrainedBaseline && codec->slices[i].slice_type%5==1)) ||
+			    (i == 0 ? codec->slices[i].first_mb_in_slice != 0 :
+                     codec->slices[i].first_mb_in_slice <= codec->slices[i-1].first_mb_in_slice) ||
+                    codec->slices[i].first_mb_in_slice >=
+                     ((unsigned int)codec->picture.picture_width_in_mbs_minus1+1) *
+                     ((unsigned int)codec->picture.picture_height_in_mbs_minus1+1) ||
+                    codec->slices[i].slice_type > 9 ||
+                    codec->slices[i].num_ref_idx_l1_active_minus1 >= 32 ||
+			    codec->slices[i].slice_data_flag != VA_SLICE_DATA_FLAG_ALL ||
+			    (vpu_sc8180x_flexible() &&
+			     codec->slices[i].num_ref_idx_l0_active_minus1 >= 32))
+				return -ENOTSUP;
+	}
 	if (!codec->have_picture || !codec->slice_length)
 		return -EINVAL;
+	if (vpu_sc8180x_flexible() &&
+	    ((!codec->sc_have_poc && !h264_random_access(codec)) ||
+	     (codec->sc_have_poc && !vpu_sc8180x_reorder() && !h264_random_access(codec) &&
+	      codec->picture.CurrPic.TopFieldOrderCnt <= codec->sc_last_poc)))
+		return -ENOTSUP;
 	if (codec->slice_length > SIZE_MAX - sizeof(codec->last_sps) -
 	    sizeof(codec->last_pps) - 16)
 		return -E2BIG;
@@ -331,6 +375,10 @@ static int h264_build_access_unit(void *private,
 	unit->new_sequence = sps_changed;
 	unit->refs_l0 = codec->refs_l0;
 	unit->refs_l1 = codec->refs_l1;
+	if (vpu_sc8180x_flexible()) {
+		codec->sc_last_poc = codec->picture.CurrPic.TopFieldOrderCnt;
+		codec->sc_have_poc = 1;
+	}
 	return 0;
 }
 

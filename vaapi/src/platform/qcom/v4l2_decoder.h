@@ -11,6 +11,7 @@
 
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,6 +27,8 @@ struct v4l2_dec_frame {
 
 struct v4l2_dec {
 	int fd;
+	void (*release_fd)(int fd, bool reusable);
+	bool recycle_fd;
 	unsigned int width, height;	/* stream dimensions */
 	unsigned int cap_pixfmt;		/* V4L2 CAPTURE format: NV12 or P010 */
 
@@ -61,6 +64,8 @@ int v4l2_dec_supports_capture_format(const char *dev,
 				      unsigned int pixelformat);
 int v4l2_dec_supports_output_format(const char *dev,
 				     unsigned int pixelformat);
+int v4l2_dec_supports_format_fd(int fd, enum v4l2_buf_type type,
+			       unsigned int pixelformat);
 
 /* Locate the Iris decoder node by sysfs name/driver.  Returns a malloc'd
  * "/dev/videoN" path the caller must free, or NULL if no decoder is present.
@@ -74,6 +79,11 @@ char *v4l2_dec_find_iris_device(void);
 int v4l2_dec_open(struct v4l2_dec *d, const char *dev,
 		  unsigned int width, unsigned int height,
 		  unsigned int pixelformat, unsigned int cap_pixelformat);
+/* Takes ownership of fd including on setup failure. */
+int v4l2_dec_open_fd(struct v4l2_dec *d, int fd, bool recycle,
+		     void (*release)(int, bool),
+		     const char *dev, unsigned int width, unsigned int height,
+		     unsigned int pixelformat, unsigned int cap_pixelformat);
 /* Configure CAPTURE to import a fixed ring of caller-owned DMA-BUFs.  Must be
  * called after open and before start; the fds remain owned by the caller. */
 int v4l2_dec_set_capture_dmabufs(struct v4l2_dec *d, const int *fds,
@@ -109,6 +119,7 @@ int v4l2_dec_flush(struct v4l2_dec *d);
 int v4l2_dec_attach_surface_fence(struct v4l2_dec *d, int dmabuf_fd,
 				  uint64_t token);
 int v4l2_dec_signal_surface_fence(struct v4l2_dec *d, uint64_t token);
+int v4l2_dec_cancel_surface_fence(struct v4l2_dec *d, uint64_t token);
 int v4l2_dec_stop(struct v4l2_dec *d);
 void v4l2_dec_close(struct v4l2_dec *d);
 

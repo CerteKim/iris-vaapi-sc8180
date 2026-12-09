@@ -5,8 +5,11 @@
 
 #ifndef __IRIS_INSTANCE_H__
 #define __IRIS_INSTANCE_H__
+#include "iris_sc8180x_format.h"
 
 #include <media/v4l2-ctrls.h>
+#include <linux/workqueue.h>
+#include <linux/spinlock.h>
 
 #include "iris_buffer.h"
 #include "iris_core.h"
@@ -91,8 +94,24 @@ struct iris_fmt {
  */
 
 struct iris_inst {
+ struct sc_decode_format sc_format;
 	struct list_head		list;
 	struct iris_core		*core;
+	struct work_struct sc_frame_work;
+ struct delayed_work sc_async_work;
+ unsigned long sc_async_eos_deadline;
+	struct work_struct sc_drain_work;
+	bool sc_drain_requested, sc_drain_canceled;
+	bool sc_drain_finished;
+	u64 sc_source_queued, sc_frames_returned, sc_drain_target;
+	bool sc_frame_consumed;
+	bool sc_frame_keyframe;
+	bool sc_drain_attempted;
+	u32 sc_frame_jobs;
+	bool sc_source_seen, sc_first_ready;
+	struct vb2_v4l2_buffer *sc_first_src;
+	void *sc_first_frame;
+	spinlock_t sc_frame_lock;
 	u32				session_id;
 	struct mutex			ctx_q_lock;/* lock to serialize queues related ioctls */
 	struct mutex			lock; /* lock to serialize forward and reverse threads */
@@ -151,6 +170,8 @@ struct iris_inst {
 	struct list_head		surface_fences;
 	u64				surface_fence_context;
 	u64				surface_fence_seqno;
+ u64 surface_fence_last_token;
+ u32 surface_fence_pending;
 	void				*vp9_iova_hole_vaddr;
 	dma_addr_t			vp9_iova_hole_daddr;
 	size_t				vp9_iova_hole_size;

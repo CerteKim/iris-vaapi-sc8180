@@ -2,6 +2,7 @@
 /* VA config objects and the profile/capability queries they are built on. */
 
 #include "vaapi_internal.h"
+#include "sc8180x_bringup.h"
 
 int
 vpu_profile_is_10bit(VAProfile profile)
@@ -45,6 +46,8 @@ vpu_profile_supported(struct vpu_drv_data *dd, VAProfile profile)
 {
 	enum vpu_pixel_format format;
 
+	if (vpu_sc8180x_bringup() && !vpu_sc8180x_h264_profile(profile) && !(vpu_sc8180x_flexible() && profile == VAProfileHEVCMain))
+		return 0;
 	if (!vpu_profile_known(profile) || !dd || !dd->platform)
 		return 0;
 	format = vpu_profile_is_10bit(profile) ? VPU_PIXEL_FORMAT_P010 :
@@ -133,7 +136,8 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
 			break;
 		case VAConfigAttribMaxPictureWidth:
 		case VAConfigAttribMaxPictureHeight:
-			attrib_list[i].value = 4096;
+			attrib_list[i].value = vpu_sc8180x_bringup() ?
+				(attrib_list[i].type == VAConfigAttribMaxPictureWidth ? (vpu_sc8180x_flexible()?1920:1280) : (vpu_sc8180x_flexible()?1088:720)) : 4096;
 			break;
 		default:
 			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;

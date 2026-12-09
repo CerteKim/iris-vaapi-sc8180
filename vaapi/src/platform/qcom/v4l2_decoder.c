@@ -21,6 +21,7 @@
 
 #include "v4l2_decoder.h"
 #include "surface_fence.h"
+#include "sc8180x_bringup.h"
 
 #define OUT_BUFFERS	16
 #define CAP_BUFFERS	20
@@ -107,31 +108,35 @@ char *v4l2_dec_find_iris_device(void)
 	return device;
 }
 
-static int v4l2_dec_supports_format(const char *dev,
-				    enum v4l2_buf_type type,
-				    unsigned int pixelformat)
+int v4l2_dec_supports_format_fd(int fd, enum v4l2_buf_type type,
+			       unsigned int pixelformat)
 {
 	struct v4l2_fmtdesc fmt;
-	int fd;
-
-	if (!dev || !*dev)
-		return 0;
-
-	fd = open(dev, O_RDWR | O_NONBLOCK);
-	if (fd < 0)
-		return 0;
 
 	memset(&fmt, 0, sizeof(fmt));
 	fmt.type = type;
 	while (xioctl(fd, VIDIOC_ENUM_FMT, &fmt) == 0) {
-		if (fmt.pixelformat == pixelformat) {
-			close(fd);
+		if (fmt.pixelformat == pixelformat)
 			return 1;
-		}
 		fmt.index++;
 	}
-	close(fd);
 	return 0;
+}
+
+static int v4l2_dec_supports_format(const char *dev,
+				    enum v4l2_buf_type type,
+				    unsigned int pixelformat)
+{
+	int fd, supported;
+
+	if (!dev || !*dev)
+		return 0;
+	fd = open(dev, O_RDWR | O_NONBLOCK);
+	if (fd < 0)
+		return 0;
+	supported = v4l2_dec_supports_format_fd(fd, type, pixelformat);
+	close(fd);
+	return supported;
 }
 
 int v4l2_dec_supports_capture_format(const char *dev,
@@ -173,7 +178,19 @@ int v4l2_dec_signal_surface_fence(struct v4l2_dec *d, uint64_t token)
 		-errno : 0;
 }
 
-static void v4l2_dec_enable_decode_order(struct v4l2_dec *d)
+int v4l2_dec_cancel_surface_fence(struct v4l2_dec *d, uint64_t token)
+{
+	struct iris_surface_fence_cmd cmd = {
+		.op = IRIS_SURFACE_FENCE_CANCEL,
+		.dmabuf_fd = -1,
+		.token = token,
+	};
+
+	return xioctl(d->fd, VIDIOC_IRIS_SURFACE_FENCE, &cmd) < 0 ?
+		-errno : 0;
+}
+
+static int v4l2_dec_enable_decode_order(struct v4l2_dec *d)
 {
 	struct v4l2_control ctrl = {
 		.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY,
@@ -188,13 +205,15 @@ static void v4l2_dec_enable_decode_order(struct v4l2_dec *d)
 	if (xioctl(d->fd, VIDIOC_S_CTRL, &ctrl) < 0)
 		goto unsupported;
 
-	printf("v4l2-dec: firmware decode-order output enabled\n");
-	return;
+	fprintf(stderr, "v4l2-dec: decode-order control accepted; firmware output behavior is checked per frame\n");
+	return 0;
 
 unsupported:
+	int saved_errno = errno;
 	fprintf(stderr,
 		"v4l2-dec: firmware decode-order output unavailable: %s\n",
-		strerror(errno));
+		strerror(saved_errno));
+	return -saved_errno;
 }
 
 static int v4l2_dec_mmap(struct v4l2_dec *d, enum v4l2_buf_type type)
@@ -298,7 +317,8 @@ static int v4l2_dec_setup_capture(struct v4l2_dec *d)
 	d->height = fmt.fmt.pix_mp.height;
 
 	memset(&req, 0, sizeof(req));
-	req.count = d->cap_dmabuf_count ? d->cap_dmabuf_count : CAP_BUFFERS;
+	req.count = vpu_sc8180x_bringup() ? 4 :
+		(d->cap_dmabuf_count ? d->cap_dmabuf_count : CAP_BUFFERS);
 	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	req.memory = memory;
 	if (xioctl(d->fd, VIDIOC_REQBUFS, &req) < 0) {
@@ -367,7 +387,7 @@ static int v4l2_dec_setup_capture(struct v4l2_dec *d)
 		d->streaming_cap = 1;
 	}
 
-	printf("v4l2-dec: CAPTURE %ux%u sizeimage=%u bufs=%u memory=%s\n",
+	fprintf(stderr, "v4l2-dec: CAPTURE %ux%u sizeimage=%u bufs=%u memory=%s\n",
 	       d->width, d->height, fmt.fmt.pix_mp.plane_fmt[0].sizeimage,
 	       d->cap_count, memory == V4L2_MEMORY_DMABUF ? "DMABUF" : "MMAP");
 	return 0;
@@ -377,13 +397,8 @@ int v4l2_dec_open(struct v4l2_dec *d, const char *dev,
 		  unsigned int width, unsigned int height,
 		  unsigned int pixelformat, unsigned int cap_pixelformat)
 {
-	struct v4l2_capability cap;
-	struct v4l2_format cap_fmt;
-	struct v4l2_requestbuffers req;
-	struct v4l2_event_subscription sub;
-	unsigned int i;
 	char *discovered = NULL;
-	int ret;
+	int fd, ret;
 
 	memset(d, 0, sizeof(*d));
 	d->cap_memory = V4L2_MEMORY_MMAP;
@@ -398,11 +413,34 @@ int v4l2_dec_open(struct v4l2_dec *d, const char *dev,
 		dev = discovered;
 	}
 
-	d->fd = open(dev, O_RDWR | O_NONBLOCK);
-	if (d->fd < 0) {
-		fprintf(stderr, "open %s: %s\n", dev, strerror(errno));
-		return -errno;
+	fd = open(dev, O_RDWR | O_NONBLOCK);
+	if (fd < 0) {
+		ret = -errno;
+		fprintf(stderr, "open %s: %s\n", dev, strerror(-ret));
+	} else {
+		ret = v4l2_dec_open_fd(d, fd, false, NULL, dev, width, height,
+				      pixelformat, cap_pixelformat);
 	}
+	free(discovered);
+	return ret;
+}
+
+int v4l2_dec_open_fd(struct v4l2_dec *d, int fd, bool recycle,
+		     void (*release)(int, bool),
+		     const char *dev, unsigned int width, unsigned int height,
+		     unsigned int pixelformat, unsigned int cap_pixelformat)
+{
+	struct v4l2_capability cap;
+	struct v4l2_format cap_fmt;
+	struct v4l2_requestbuffers req;
+	struct v4l2_event_subscription sub;
+	unsigned int i;
+	int ret;
+
+	memset(d, 0, sizeof(*d));
+	d->cap_memory = V4L2_MEMORY_MMAP;
+	d->fd = fd;
+	d->release_fd = release;
 
 	if (xioctl(d->fd, VIDIOC_QUERYCAP, &cap) < 0) {
 		perror("QUERYCAP");
@@ -415,7 +453,7 @@ int v4l2_dec_open(struct v4l2_dec *d, const char *dev,
 		ret = -EINVAL;
 		goto error;
 	}
-	printf("v4l2-dec: device %s driver '%s' card '%s'\n", dev,
+	fprintf(stderr, "v4l2-dec: device %s driver '%s' card '%s'\n", dev,
 	       (char *)cap.driver, (char *)cap.card);
 
 	memset(&sub, 0, sizeof(sub));
@@ -470,10 +508,14 @@ int v4l2_dec_open(struct v4l2_dec *d, const char *dev,
 	 * decoder has emitted that frame in display order.  Decode-order output
 	 * makes reference frames available early enough for the driver's stable
 	 * exported backing store to be populated before presentation. */
-	v4l2_dec_enable_decode_order(d);
+	if (vpu_sc8180x_present()) {
+		ret = v4l2_dec_enable_decode_order(d);
+		if (ret) goto error;
+	} else if (!vpu_sc8180x_bringup())
+		(void)v4l2_dec_enable_decode_order(d);
 
 	memset(&req, 0, sizeof(req));
-	req.count = OUT_BUFFERS;
+	req.count = vpu_sc8180x_bringup() ? 4 : OUT_BUFFERS;
 	req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	req.memory = V4L2_MEMORY_MMAP;
 	if (xioctl(d->fd, VIDIOC_REQBUFS, &req) < 0) {
@@ -515,11 +557,10 @@ int v4l2_dec_open(struct v4l2_dec *d, const char *dev,
 	if (ret)
 		goto error;
 
-	free(discovered);
+	d->recycle_fd = recycle;
 	return 0;
 
 error:
-	free(discovered);
 	v4l2_dec_close(d);
 	return ret;
 }
@@ -751,6 +792,8 @@ int v4l2_dec_dqcap(struct v4l2_dec *d, struct v4l2_dec_frame *frame)
 			   b.timestamp.tv_usec * 1000ULL;
 	frame->capture_generation = d->cap_generation;
 	d->cap_queued[b.index] = 0;
+	if (vpu_sc8180x_bringup() && (b.flags & V4L2_BUF_FLAG_ERROR))
+		return -EIO;
 	if (b.flags & V4L2_BUF_FLAG_LAST)
 		d->eos = 1;
 
@@ -877,9 +920,35 @@ int v4l2_dec_stop(struct v4l2_dec *d)
 	return ret;
 }
 
+static bool v4l2_dec_release_queues(struct v4l2_dec *d)
+{
+	struct v4l2_requestbuffers req = {0};
+	struct v4l2_event_subscription events = {.type = V4L2_EVENT_ALL};
+
+	req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	req.memory = V4L2_MEMORY_MMAP;
+	if (xioctl(d->fd, VIDIOC_REQBUFS, &req) < 0 || req.count) {
+		fprintf(stderr, "[iris-fd] failed to release OUTPUT queue\n");
+		return false;
+	}
+	memset(&req, 0, sizeof(req));
+	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	req.memory = d->cap_memory;
+	if (xioctl(d->fd, VIDIOC_REQBUFS, &req) < 0 || req.count) {
+		fprintf(stderr, "[iris-fd] failed to release CAPTURE queue and session\n");
+		return false;
+	}
+	if (xioctl(d->fd, VIDIOC_UNSUBSCRIBE_EVENT, &events) < 0) {
+		perror("UNSUBSCRIBE_EVENT ALL");
+		return false;
+	}
+	return true;
+}
+
 void v4l2_dec_close(struct v4l2_dec *d)
 {
 	unsigned int i;
+	int stopped;
 
 	if (!d)
 		return;
@@ -910,7 +979,7 @@ void v4l2_dec_close(struct v4l2_dec *d)
 			}
 		}
 	}
-	v4l2_dec_stop(d);
+	stopped = v4l2_dec_stop(d);
 	if (d->cap_meta) {
 		for (i = 0; i < d->cap_count; i++) {
 			if (d->cap_mem && d->cap_mem[i])
@@ -935,6 +1004,16 @@ void v4l2_dec_close(struct v4l2_dec *d)
 	}
 	free(d->cap_dmabuf_fds);
 	free(d->cap_dmabuf_sizes);
-	if (d->fd >= 0)
-		close(d->fd);
+	if (d->fd >= 0) {
+		if (d->release_fd) {
+			bool reusable = d->recycle_fd && !stopped &&
+					v4l2_dec_release_queues(d);
+
+			d->release_fd(d->fd, reusable);
+		} else {
+			close(d->fd);
+		}
+	}
+	memset(d, 0, sizeof(*d));
+	d->fd = -1;
 }

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "hevc_slice_rewrite.h"
+#include "sc8180x_bringup.h"
 
 struct bit_reader {
 	const uint8_t *data;
@@ -277,7 +278,7 @@ int hevc_rewrite_slice(uint8_t *out, size_t out_size,
 	uint8_t *rbsp = NULL, *new_rbsp = NULL;
 	size_t header_bytes, ebsp_header_bytes, new_rbsp_cap;
 	size_t syntax_end, rps_start, old_rps_end, i;
-	unsigned int value, first, dependent = 0, negative, positive;
+	unsigned int value, first, dependent = 0, address = 0, negative, positive;
 	unsigned int nal_type, ctb_log2, width_ctbs, height_ctbs;
 	unsigned int address_bits, old_flag;
 	int ref_count, ret = -EINVAL;
@@ -302,6 +303,7 @@ int hevc_rewrite_slice(uint8_t *out, size_t out_size,
 				  header_bytes, &ebsp_header_bytes);
 	if (ret < 0)
 		goto out;
+	ret = -EINVAL;
 	r.data = rbsp;
 	r.size_bits = header_bytes * 8;
 	r.bit = 16;
@@ -329,16 +331,24 @@ int hevc_rewrite_slice(uint8_t *out, size_t out_size,
 		    width_ctbs > UINT_MAX / height_ctbs)
 			goto out;
 		address_bits = ceil_log2(width_ctbs * height_ctbs);
-		if (br_bits(&r, address_bits, &value))
+		if (br_bits(&r, address_bits, &address) ||
+		    (vpu_sc8180x_present() &&
+		     (!address || address >= width_ctbs * height_ctbs)))
 			goto out;
 	}
 
+	if (vpu_sc8180x_present() &&
+	    (address != slice->slice_segment_address ||
+	     dependent != slice->LongSliceFlags.fields.dependent_slice_segment_flag))
+		goto out;
 	if (dependent) {
 		ret = copy_nal(out, out_size, nal, nal_size);
 		goto out;
 	}
 	if (br_bits(&r, pic->num_extra_slice_header_bits, &value) ||
 	    br_ue(&r, &value))
+		goto out;
+	if (vpu_sc8180x_present() && value != slice->LongSliceFlags.fields.slice_type)
 		goto out;
 	if (pic->slice_parsing_fields.bits.output_flag_present_flag &&
 	    br_bit(&r, &value))

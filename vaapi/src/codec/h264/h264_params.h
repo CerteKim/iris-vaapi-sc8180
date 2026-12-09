@@ -26,7 +26,13 @@ int h264_build_pps(uint8_t *out, size_t out_size,
 /* Return a bit mask describing which PPS defaults the slice actually uses:
  * bit 0 is list 0 and bit 1 is list 1.  A zero mask means that the slice
  * carries num_ref_idx_active_override_flag=1 (or is an intra slice). */
+int h264_sc_picture_supported(const VAPictureParameterBufferH264 *pic,
+                             VAProfile profile, unsigned int width,
+                             unsigned int height);
 int h264_slice_default_ref_mask(const uint8_t *nal, size_t nal_size,
 				const VAPictureParameterBufferH264 *pic);
+
+int h264_slice_default_ref_mask_info(const uint8_t *nal,size_t nal_size,
+ const VAPictureParameterBufferH264 *pic,unsigned int *first_mb,unsigned int *slice_type);
 
 #endif

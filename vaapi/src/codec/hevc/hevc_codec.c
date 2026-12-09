@@ -8,11 +8,14 @@
 
 #include "codec/codec_internal.h"
 #include "hevc_params.h"
+#include "sc8180x_bringup.h"
 #include "hevc_slice_rewrite.h"
 
 #define HEVC_MAX_SLICES 128
 
 struct hevc_codec {
+ VAProfile profile;
+ unsigned int width,height;
 	VAPictureParameterBufferHEVC picture;
 	VAIQMatrixBufferHEVC iq_matrix;
 	int have_picture;
@@ -47,6 +50,8 @@ struct hevc_codec {
 	uint64_t rewrite_bytes;
 	uint64_t rewrites;
 	int stats_enabled;
+	int sc_have_poc;
+	int32_t sc_last_poc;
 };
 
 static uint64_t hevc_monotonic_ns(void)
@@ -79,6 +84,7 @@ static void hevc_reset_session(void *private)
 	codec->raw_sps_length = 0;
 	codec->raw_pps_length = 0;
 	codec->last_raw_sps_length = 0;
+	codec->sc_have_poc = 0;
 }
 
 static void hevc_begin_picture(void *private)
@@ -105,7 +111,8 @@ static void *hevc_create(VAProfile profile, unsigned int width,
 
 	if (!codec)
 		return NULL;
-	codec->stats_enabled = getenv("VPU_VAAPI_STATS") != NULL;
+	codec->profile=profile;codec->width=width;codec->height=height;
+ codec->stats_enabled = getenv("VPU_VAAPI_STATS") != NULL;
 	hevc_reset_session(codec);
 	hevc_begin_picture(codec);
 	return codec;
@@ -381,9 +388,53 @@ static int hevc_build_access_unit(void *private,
 	int bytes;
 	int ret;
 
+
+ if (vpu_sc8180x_bringup()) {
+  if (!vpu_sc8180x_flexible() || codec->profile != VAProfileHEVCMain || codec->picture.pic_width_in_luma_samples>codec->width || codec->picture.pic_height_in_luma_samples>codec->height || codec->width-codec->picture.pic_width_in_luma_samples>=32 || codec->height-codec->picture.pic_height_in_luma_samples>=32 || !vpu_sc8180x_geometry(codec->picture.pic_width_in_luma_samples,codec->picture.pic_height_in_luma_samples) ||
+      codec->picture.bit_depth_luma_minus8 || codec->picture.bit_depth_chroma_minus8 ||
+      codec->picture.pic_fields.bits.chroma_format_idc != 1 ||
+      codec->picture.sps_max_dec_pic_buffering_minus1 > 3 ||
+      !codec->slice_count || codec->slice_count > HEVC_MAX_SLICES ||
+      (!vpu_sc8180x_present() && codec->slice_count != 1)) {
+   if(getenv("VPU_VAAPI_DEBUG"))fprintf(stderr,"[hevc-sc] rejected profile=%d context=%ux%u coded=%ux%u depth=%u/%u chroma=%u reorder=%u bipred=%u dpb=%u slices=%u\n",codec->profile,codec->width,codec->height,codec->picture.pic_width_in_luma_samples,codec->picture.pic_height_in_luma_samples,codec->picture.bit_depth_luma_minus8,codec->picture.bit_depth_chroma_minus8,codec->picture.pic_fields.bits.chroma_format_idc,codec->picture.pic_fields.bits.NoPicReorderingFlag,codec->picture.pic_fields.bits.NoBiPredFlag,codec->picture.sps_max_dec_pic_buffering_minus1,codec->slice_count);
+   return -ENOTSUP;
+  }
+  if (codec->slice_count > 1) {
+   unsigned int previous = 0;
+
+   if (codec->picture.pic_fields.bits.tiles_enabled_flag ||
+       codec->picture.slice_parsing_fields.bits.dependent_slice_segments_enabled_flag)
+    return -ENOTSUP;
+   for (unsigned int i = 0; i < codec->slice_count; i++) {
+    const VASliceParameterBufferHEVC *slice = &codec->slices[i];
+    unsigned int address = slice->slice_segment_address;
+
+    if ((!i && address) || (i && address <= previous) ||
+        slice->LongSliceFlags.fields.dependent_slice_segment_flag ||
+        slice->LongSliceFlags.fields.LastSliceOfPic != (i + 1 == codec->slice_count))
+     return -ENOTSUP;
+    previous = address;
+   }
+  }
+  for (unsigned int i = 0; i < codec->slice_count; i++) {
+   const VASliceParameterBufferHEVC *slice = &codec->slices[i];
+   unsigned int type = slice->LongSliceFlags.fields.slice_type;
+
+   if (type > 2 || (!type && !vpu_sc8180x_reorder()) ||
+       slice->slice_data_flag != VA_SLICE_DATA_FLAG_ALL ||
+       slice->num_ref_idx_l0_active_minus1 >= 15 ||
+       slice->num_ref_idx_l1_active_minus1 >= 15)
+    return -ENOTSUP;
+  }
+ }
 	if (!codec->have_picture || !codec->slice_length ||
 	    codec->slice_next != codec->slice_count)
 		return -EINVAL;
+	if (vpu_sc8180x_flexible() &&
+	    ((!codec->sc_have_poc && !hevc_random_access(codec)) ||
+	     (codec->sc_have_poc && !vpu_sc8180x_reorder() && !codec->picture.slice_parsing_fields.bits.IdrPicFlag &&
+	      codec->picture.CurrPic.pic_order_cnt <= codec->sc_last_poc)))
+		return -ENOTSUP;
 	if (codec->slice_length > SIZE_MAX - sizeof(codec->raw_vps) -
 	    sizeof(codec->raw_sps) - sizeof(codec->raw_pps) -
 	    sizeof(codec->last_sps) - 32)
@@ -395,6 +446,7 @@ static int hevc_build_access_unit(void *private,
 	if (ret)
 		return ret;
 	data = codec->access_unit;
+ if(vpu_sc8180x_flexible() && hevc_cache_raw_parameter_sets(codec))return -ENOTSUP;
 
 	raw_in_unit = codec->rewritten ? 0 :
 		hevc_cache_raw_parameter_sets(codec);
@@ -494,6 +546,10 @@ complete:
 	unit->rewrite_ns = codec->rewrite_ns;
 	unit->rewrite_bytes = codec->rewrite_bytes;
 	unit->rewrites = codec->rewrites;
+	if (vpu_sc8180x_flexible()) {
+		codec->sc_last_poc = codec->picture.CurrPic.pic_order_cnt;
+		codec->sc_have_poc = 1;
+	}
 	return 0;
 }
 

@@ -94,5 +94,7 @@ int vpu_platform_session_attach_surface_fence(struct vpu_platform_session *sessi
 				     int dmabuf_fd, uint64_t token);
 int vpu_platform_session_signal_surface_fence(struct vpu_platform_session *session,
 				     uint64_t token);
+int vpu_platform_session_cancel_surface_fence(struct vpu_platform_session *session,
+				     uint64_t token);
 
 #endif

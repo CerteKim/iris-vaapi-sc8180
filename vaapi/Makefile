@@ -3,7 +3,7 @@ CC ?= gcc
 CFLAGS ?= -O2
 # VA driver callbacks intentionally leave some ABI parameters unused.
 CFLAGS += -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden
-CPPFLAGS += $(shell pkg-config --cflags libva 2>/dev/null)
+CPPFLAGS += -Isrc $(shell pkg-config --cflags libva libdrm 2>/dev/null)
 LDLIBS += -lva -ldl -pthread
 
 ifneq ($(shell pkg-config --exists vulkan 2>/dev/null && echo yes),)
@@ -16,7 +16,8 @@ DRIVER = $(BUILD)/vpu_drv_video.so
 QCOM_V4L2_OBJ = $(BUILD)/qcom_v4l2_decoder.o
 PLATFORM_CORE_OBJ = $(BUILD)/platform.o
 QCOM_PLATFORM_OBJ = $(BUILD)/qcom_iris.o
-PLATFORM_OBJS = $(PLATFORM_CORE_OBJ) $(QCOM_PLATFORM_OBJ) $(QCOM_V4L2_OBJ)
+QCOM_FD_POOL_OBJ = $(BUILD)/qcom_fd_pool.o
+PLATFORM_OBJS = $(PLATFORM_CORE_OBJ) $(QCOM_PLATFORM_OBJ) $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ)
 CODEC_CORE_OBJ = $(BUILD)/codec.o
 H264_CODEC_OBJ = $(BUILD)/h264_codec.o
 HEVC_CODEC_OBJ = $(BUILD)/hevc_codec.o
@@ -126,7 +127,11 @@ $(PLATFORM_CORE_OBJ): src/platform/platform.c src/platform/platform.h src/platfo
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/platform/platform.c
 
-$(QCOM_PLATFORM_OBJ): src/platform/qcom/iris.c src/platform/platform.h src/platform/platform_internal.h src/platform/qcom/v4l2_decoder.h
+$(QCOM_FD_POOL_OBJ): src/platform/qcom/fd_pool.c src/platform/qcom/fd_pool.h src/platform/qcom/v4l2_decoder.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ $<
+
+$(QCOM_PLATFORM_OBJ): src/platform/qcom/iris.c src/platform/platform.h src/platform/platform_internal.h src/platform/qcom/v4l2_decoder.h src/platform/qcom/fd_pool.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/platform/qcom/iris.c
 
@@ -154,7 +159,7 @@ $(HEVC_OBJ): src/codec/hevc/hevc_params.c src/codec/hevc/hevc_params.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
-$(HEVC_REWRITE_OBJ): src/codec/hevc/hevc_slice_rewrite.c src/codec/hevc/hevc_slice_rewrite.h
+$(HEVC_REWRITE_OBJ): src/codec/hevc/hevc_slice_rewrite.c src/codec/hevc/hevc_slice_rewrite.h src/sc8180x_bringup.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 

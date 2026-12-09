@@ -184,6 +184,7 @@ struct iris_hfi_legacy_queue_table_header {
 };
 
 struct iris_iface_q_info {
+	u32 capacity; /* host-owned bytes; not the firmware q_size */
 	struct iris_hfi_queue_header *qhdr;
 	dma_addr_t	device_addr;
 	void		*kernel_vaddr;
@@ -193,6 +194,7 @@ int iris_hfi_queues_init(struct iris_core *core);
 void iris_hfi_queues_deinit(struct iris_core *core);
 
 int iris_hfi_queue_cmd_write_locked(struct iris_core *core, void *pkt, u32 pkt_size);
+int iris_hfi_queue_cmd_enqueue_locked(struct iris_core *core, void *pkt, u32 pkt_size);
 int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size);
 int iris_hfi_queue_msg_read(struct iris_core *core, void *pkt);
 int iris_hfi_queue_dbg_read(struct iris_core *core, void *pkt);

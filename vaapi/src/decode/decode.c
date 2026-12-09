@@ -19,6 +19,7 @@
 #include <time.h>
 
 #include "decode_internal.h"
+#include "sc8180x_bringup.h"
 
 /* VA-API has no decoder-reset callback (modern libva has no vaFlush), and
  * Chromium's Reset() neither sends EOS nor recreates the VAContext.  A
@@ -88,11 +89,14 @@ vpu_decode_create(const struct vpu_platform *platform)
 			return NULL;
 		}
 		ctx->platform_quirks = vpu_platform_quirks(platform);
+        if(vpu_sc8180x_reorder())ctx->platform_quirks &= ~VPU_PLATFORM_QUIRK_HEVC_CAPTURE_FIFO;
 
 		pthread_mutexattr_init(&attr);
 		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
 		pthread_mutex_init(&ctx->mutex, &attr);
 		pthread_mutexattr_destroy(&attr);
+        pthread_mutex_init(&ctx->lifetime_mutex,NULL);
+        pthread_cond_init(&ctx->lifetime_changed,NULL);
 		reset_stream_state(ctx);
 		ctx->stats_enabled = getenv("VPU_VAAPI_STATS") != NULL;
 		ctx->force_h264_sync_end =
@@ -108,12 +112,14 @@ detach_owned_surfaces(struct vpu_decode_ctx *ctx)
 
 	if (!ctx->surfs)
 		return;
+ if(vpu_sc8180x_reorder())pthread_mutex_lock(&ctx->surfs->owner_mutex);
 	for (i = 0; i < ctx->surfs->n; i++) {
 		struct vpu_surface *s = &ctx->surfs->s[i];
 
 		if (s->owner == ctx)
 			s->owner = NULL;
 	}
+ if(vpu_sc8180x_reorder())pthread_mutex_unlock(&ctx->surfs->owner_mutex);
 }
 
 void
@@ -121,6 +127,12 @@ vpu_decode_destroy(struct vpu_decode_ctx *ctx)
 {
 	if (!ctx)
 		return;
+ if(vpu_sc8180x_reorder()) {
+  /* Signal before taking the session mutex: a waiting sync owns it and
+   * must be allowed to send this explicit terminal EOS on our behalf. */
+  __atomic_store_n(&ctx->destroying,1,__ATOMIC_RELEASE);
+  pthread_mutex_lock(&ctx->mutex);
+ }
 	if (ctx->dec_open) {
 		/* Complete accepted work on normal context destruction.  Asynchronous
 		 * clients such as FFmpeg's null sink may never call vaSyncSurface; a
@@ -130,6 +142,7 @@ vpu_decode_destroy(struct vpu_decode_ctx *ctx)
 			(void)vpu_decode_flush(ctx);
 		finish_pending_writes(ctx);
 		vpu_platform_session_close(ctx->session);
+        ctx->dec_open=0;
 	}
 	/* Chromium destroys and recreates the VAContext on every seek while
 	 * keeping the surface pool.  Abandon the stream epoch *after* the final
@@ -138,7 +151,10 @@ vpu_decode_destroy(struct vpu_decode_ctx *ctx)
 	 * cannot leak their pre-seek contents.  VP9 is excluded (retired
 	 * predecessor contexts and show_existing_frame rely on cross-context
 	 * surfaces). */
-	if (ctx->codec != VPU_CODEC_VP9)
+	/* Completed VA surfaces outlive their context. In the bounded no-seek
+	 * mode, keep them readable after EOF while FFmpeg's transfer/filter
+	 * thread finishes; a later BeginPicture invalidates its own target. */
+	if (!vpu_sc8180x_flexible() && ctx->codec != VPU_CODEC_VP9)
 		surfs_begin_epoch(ctx->surfs);
 	/* Release this context's CAPTURE imports from the display-level Vulkan
 	 * cache.  Surfaces outlive their decode context and their destination
@@ -174,6 +190,14 @@ vpu_decode_destroy(struct vpu_decode_ctx *ctx)
 			(unsigned long long)ctx->stats_h264_async);
 	}
 	detach_owned_surfaces(ctx);
+ if(vpu_sc8180x_reorder()) {
+  pthread_mutex_unlock(&ctx->mutex);
+  pthread_mutex_lock(&ctx->lifetime_mutex);
+  while(ctx->sync_refs)pthread_cond_wait(&ctx->lifetime_changed,&ctx->lifetime_mutex);
+  pthread_mutex_unlock(&ctx->lifetime_mutex);
+ }
+ pthread_cond_destroy(&ctx->lifetime_changed);
+ pthread_mutex_destroy(&ctx->lifetime_mutex);
 	vpu_codec_destroy(ctx->codec_adapter);
 	vpu_platform_session_destroy(ctx->session);
 	pthread_mutex_destroy(&ctx->mutex);
@@ -198,7 +222,7 @@ void
 vpu_decode_set_surfaces(struct vpu_decode_ctx *ctx, struct vpu_surfaces *t)
 {
 	ctx->surfs = t;
-	ctx->vk_copy = t ? t->vk_copy : NULL;
+	ctx->vk_copy = vpu_sc8180x_present() ? NULL : (t ? t->vk_copy : NULL);
 }
 
 int
@@ -208,7 +232,7 @@ vpu_decode_set_render_targets(struct vpu_decode_ctx *ctx,
 	const char *slots_env;
 	unsigned int i, direct_count = 0;
 
-	if (!getenv("VPU_DIRECT_CAPTURE") ||
+	if (vpu_sc8180x_present() || !getenv("VPU_DIRECT_CAPTURE") ||
 	    !(ctx->platform_quirks & VPU_PLATFORM_QUIRK_HEVC_CAPTURE_FIFO) ||
 	    ctx->codec != VPU_CODEC_HEVC)
 		return 0;
@@ -420,7 +444,7 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 			"[copy] WARNING frame %u bytes > backing %u; "
 			"dropping surface %u\n",
 			frame->bytesused, s->bsize, id);
-		surface_finish_write(ctx->session, s);
+		(vpu_sc8180x_present()?surface_cancel_write(ctx->session,s):surface_finish_write(ctx->session,s));
 		vpu_platform_session_requeue_index(ctx->session, frame->index);
 		return -1;
 	} else if (frame->bytesused) {
@@ -446,10 +470,12 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 			fprintf(stderr,
 				"[copy] DMA-BUF sync/copy failed for surface %u: %s\n",
 				id, strerror(-copy_ret));
+   if(vpu_sc8180x_present())surface_cancel_write(ctx->session,s);
 			vpu_platform_session_requeue_index(ctx->session, frame->index);
 			return -1;
 		}
 	} else {
+  if(vpu_sc8180x_present()){surface_cancel_write(ctx->session,s);return -EIO;}
 		surface_finish_write(ctx->session, s);
 	}
 	{
@@ -477,6 +503,7 @@ vpu_decode_begin_impl(struct vpu_decode_ctx *ctx, VASurfaceID target)
 		return ctx->fatal_error;
 	if (!s)
 		return -EINVAL;
+ if(vpu_sc8180x_present() && (s->present_write_failed || s->write_started || s->fence_token || (s->queued && !s->decoded)))return -EBUSY;
 	/* Never recycle a target while an earlier GPU copy still writes it. */
 	if (finish_vk_surface(ctx, target, 1) < 0)
 		return -EIO;
@@ -518,10 +545,12 @@ vpu_decode_begin_impl(struct vpu_decode_ctx *ctx, VASurfaceID target)
 		 * earlier picture must become pending again, otherwise
 		 * vaSyncSurface can return the stale backing before the newly
 		 * decoded picture is copied into it. */
+		if(vpu_sc8180x_reorder())pthread_mutex_lock(&ctx->surfs->owner_mutex);
 		s->generation++;
 		ctx->current_generation = s->generation;
 		s->decoded = 0;
 		s->queued = 0;
+        if(vpu_sc8180x_reorder())pthread_mutex_unlock(&ctx->surfs->owner_mutex);
 		/* Do NOT claim the epoch here: a surface only becomes valid for the
 		 * current stream when a decoded frame actually lands in it
 		 * (surfaces_mark_decoded).  A picture whose CAPTURE frame is dropped
@@ -605,7 +634,11 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
 			reason = "eos";
 		else if (codec_unit.new_sequence)
 			reason = "new-sequence";
-		else if (gap >= stream_idle_ns())
+		/* The bounded SC8180X mode explicitly excludes seeking. Normal
+		 * browser scheduling can exceed100ms before an in-stream IDR;
+		 * elapsed wall time alone must not reopen its firmware session.
+		 * Preserve explicit EOS and sequence-change handling above. */
+		else if (!vpu_sc8180x_bringup() && gap >= stream_idle_ns())
 			reason = "idle";
 
 		if (reason) {
@@ -679,9 +712,14 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
 				if (qt) {
 					uint64_t token = ctx->seq + 1;
 
-					qt->queued = 1;
-					qt->owner = ctx;
-					if (ctx->direct_capture ||
+					if(vpu_sc8180x_reorder())pthread_mutex_lock(&ctx->surfs->owner_mutex);
+                    qt->queued = 1;
+                    qt->owner = ctx;
+                    if(vpu_sc8180x_reorder())pthread_mutex_unlock(&ctx->surfs->owner_mutex);
+					if (vpu_sc8180x_present()) {
+      ret=surface_begin_present_write(ctx->session,qt);
+      if(ret)return ret;
+     } else if (ctx->direct_capture ||
 					    (ctx->vk_copy && !ctx->vk_copy_failed))
 						surface_begin_device_write(ctx->session, qt, token);
 					else
@@ -873,10 +911,9 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
 			!ctx->second_field;
 		/* The first field of a pair cannot complete until the second is
 		 * submitted, so never block on an exported target here. */
-		int exported_wait = wait_exported_codec && target &&
+		int exported_wait = !vpu_sc8180x_reorder() && wait_exported_codec && target &&
 			target->exported && !first_field;
-		int forced_wait = ctx->codec == VPU_CODEC_H264 &&
-			ctx->force_h264_sync_end;
+		int forced_wait = vpu_sc8180x_present() || (!vpu_sc8180x_reorder() && ((ctx->codec == VPU_CODEC_H264 && ctx->force_h264_sync_end) || vpu_sc8180x_flexible()));
 
 		if (exported_wait || forced_wait) {
 			uint64_t wait_start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
@@ -921,6 +958,12 @@ vpu_decode_end(struct vpu_decode_ctx *ctx)
 
 	pthread_mutex_lock(&ctx->mutex);
 	ret = vpu_decode_end_impl(ctx);
+ if(ret && vpu_sc8180x_present()) {
+  ctx->fatal_error=ret;
+  finish_pending_writes(ctx);
+  struct vpu_surface *s=find_surface(ctx,ctx->current_target);
+  if(s){s->decoded=0;s->present_write_failed=1;}
+ }
 	pthread_mutex_unlock(&ctx->mutex);
 	return ret;
 }

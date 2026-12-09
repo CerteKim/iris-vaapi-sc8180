@@ -6,6 +6,7 @@
  * operating on struct vpu_drv_data from vaapi_internal.h. */
 
 #include "vaapi_internal.h"
+#include <va/va_dricommon.h>
 
 const VAEntrypoint vpu_entrypoints[VPU_NUM_ENTRYPOINTS] = {
 	VAEntrypointVLD,
@@ -50,6 +51,8 @@ vpu_ensure_surfs(struct vpu_drv_data *dd)
 {
 	if (!dd->surfs)
 		dd->surfs = vpu_surfaces_create();
+	if (dd->surfs)
+		vpu_surfaces_set_render_fd(dd->surfs, dd->render_fd);
 	return dd->surfs;
 }
 
@@ -249,6 +252,7 @@ __vaDriverInit_1_0(VADriverContextP ctx, int major_version, int minor_version)
 
 		if (!dd)
 			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		dd->render_fd = ctx->drm_state ? ((struct drm_state *)ctx->drm_state)->fd : -1;
 		dd->platform = vpu_platform_create(NULL, NULL);
 		if (!dd->platform) {
 			free(dd);

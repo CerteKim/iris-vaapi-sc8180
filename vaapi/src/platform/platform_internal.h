@@ -43,6 +43,7 @@ struct vpu_platform_ops {
 	int (*attach_surface_fence)(void *session, int dmabuf_fd,
 				    uint64_t token);
 	int (*signal_surface_fence)(void *session, uint64_t token);
+	int (*cancel_surface_fence)(void *session, uint64_t token);
 };
 
 extern const struct vpu_platform_ops qcom_vpu_platform_ops;

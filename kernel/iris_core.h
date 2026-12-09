@@ -5,6 +5,7 @@
 
 #ifndef __IRIS_CORE_H__
 #define __IRIS_CORE_H__
+#include "iris_sc8180x_format.h"
 
 #include <linux/types.h>
 #include <linux/pm_domain.h>
@@ -82,6 +83,11 @@ enum domain_type {
  */
 
 struct iris_core {
+ bool sc8180x_flexible;
+ bool sc8180x_reorder;
+ bool sc8180x_present;
+ struct sc_decode_format sc_format;
+ u32 sc_req_output[2],sc_req_internal[5],sc_req_count[2];
 	struct device				*dev;
 	void __iomem				*reg_base;
 	int					irq;
@@ -127,6 +133,43 @@ struct iris_core {
 	bool					recovery_pending;
 	bool					vpu_suspended;
 	bool					vpu_powered;
+	/* Restricted SC8180X V4L2 path: no firmware frame submission, pinned power. */
+	bool					sc8180x_host_buffers;
+	bool					sc8180x_v4l2_sessions;
+	bool					sc8180x_host_streaming;
+	bool					sc8180x_session_config;
+	bool					sc8180x_buffer_query;
+	bool					sc8180x_internal_buffers;
+	bool					sc8180x_load_resources;
+	bool					sc8180x_release_resources;
+	bool					sc8180x_session_start;
+	bool					sc8180x_session_stop;
+	bool					sc8180x_output_buffers;
+	bool					sc8180x_event_notify;
+	bool					sc8180x_fill_buffers;
+	bool					sc8180x_fill_pool;
+	bool sc8180x_decode_test;
+	bool sc8180x_v4l2_bridge;
+	bool sc8180x_multi_frame;
+	bool sc8180x_recycle_output;
+	bool sc8180x_motion;
+	bool sc8180x_ip_stream;
+	bool sc8180x_eos_test;
+	bool sc8180x_stream_test;
+	bool sc8180x_async_drain;
+	bool sc8180x_long_stream;
+	bool sc8180x_resume;
+	bool sc8180x_zero_alloc_eos;
+	bool sc8180x_iris1_eos;
+	bool sc8180x_host_drain;
+	bool sc8180x_source_change;
+	u32 sc_source_events, sc_staged_frames, sc_staged_deliveries;
+	u32 sc_decoder_restarts, sc_resume_refills, sc_held_sources, sc_start_noops;
+	u32 sc_cmd_wraps, sc_msg_wraps;
+	u32 sc_async_stops, sc_async_pending, sc_async_rejected, sc_async_completed;
+	u32					sc_next_session_id;
+	u32					sc_host_opens;
+	u32					sc_host_closes;
 	/* encoder and decoder have overlapping caps, so two different arrays are required */
 	struct platform_inst_fw_cap		inst_fw_caps_dec[INST_FW_CAP_MAX];
 	struct platform_inst_fw_cap		inst_fw_caps_enc[INST_FW_CAP_MAX];

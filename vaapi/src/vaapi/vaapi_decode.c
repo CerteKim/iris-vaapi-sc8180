@@ -3,6 +3,7 @@
  * BeginPicture/RenderPicture/EndPicture and surface-sync entrypoints. */
 
 #include "vaapi_internal.h"
+#include "sc8180x_bringup.h"
 
 static struct vpu_decode_ctx *
 vpu_context_engine(struct vpu_drv_data *dd, VAContextID context_id)
@@ -36,6 +37,8 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 	struct vpu_decode_ctx *eng;
 	struct vpu_config *cfg;
 
+	if (vpu_sc8180x_bringup() && !vpu_sc8180x_geometry(picture_width,picture_height))
+		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
 	dd = vpu_drv_data(ctx);
 	if (!dd)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;

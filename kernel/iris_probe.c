@@ -14,6 +14,7 @@
 #include "iris_core.h"
 #include "iris_ctrls.h"
 #include "iris_vidc.h"
+#include "iris_sc8180x.h"
 
 static int iris_init_icc(struct iris_core *core)
 {
@@ -192,6 +193,10 @@ static void iris_remove(struct platform_device *pdev)
 {
 	struct iris_core *core;
 
+	if (iris_sc8180x_device(&pdev->dev)) {
+		iris_sc8180x_remove(pdev);
+		return;
+	}
 	core = platform_get_drvdata(pdev);
 	if (!core)
 		return;
@@ -222,6 +227,9 @@ static int iris_probe(struct platform_device *pdev)
 	struct iris_core *core;
 	u64 dma_mask;
 	int ret;
+
+	if (iris_sc8180x_device(dev))
+		return iris_sc8180x_probe(pdev);
 
 	core = devm_kzalloc(&pdev->dev, sizeof(*core), GFP_KERNEL);
 	if (!core)
@@ -320,6 +328,8 @@ static int __maybe_unused iris_pm_suspend(struct device *dev)
 	struct iris_core *core;
 	int ret = 0;
 
+	if (iris_sc8180x_device(dev))
+		return iris_sc8180x_suspend(dev);
 	core = dev_get_drvdata(dev);
 
 	mutex_lock(&core->lock);
@@ -339,6 +349,8 @@ static int __maybe_unused iris_pm_resume(struct device *dev)
 	struct iris_core *core;
 	int ret = 0;
 
+	if (iris_sc8180x_device(dev))
+		return iris_sc8180x_suspend(dev);
 	core = dev_get_drvdata(dev);
 
 	mutex_lock(&core->lock);
@@ -354,34 +366,29 @@ exit:
 	return ret;
 }
 
+static int iris_system_suspend(struct device *dev)
+{
+	if (iris_sc8180x_device(dev))
+		return iris_sc8180x_system_suspend(dev);
+	return pm_runtime_force_suspend(dev);
+}
+static int iris_system_resume(struct device *dev)
+{
+	if (iris_sc8180x_device(dev)) {
+		iris_sc8180x_system_resume(dev);
+		return 0;
+	}
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops iris_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(iris_system_suspend, iris_system_resume)
 	SET_RUNTIME_PM_OPS(iris_pm_suspend, iris_pm_resume, NULL)
 };
 
 static const struct of_device_id iris_dt_match[] = {
-	{
-		.compatible = "qcom,qcs8300-iris",
-		.data = &qcs8300_data,
-	},
-	{
-		.compatible = "qcom,sm8250-venus",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8150-iris",
-		.data = &sm8150_data,
-	},
-	{
-		.compatible = "qcom,sm8550-iris",
-		.data = &sm8550_data,
-	},
-	{
-		.compatible = "qcom,sm8650-iris",
-		.data = &sm8650_data,
-	},
-	{ },
+	{ .compatible = "certe,sc8180x-vpu-diag" },
+	{ }
 };
 MODULE_DEVICE_TABLE(of, iris_dt_match);
 
@@ -389,7 +396,8 @@ static struct platform_driver qcom_iris_driver = {
 	.probe = iris_probe,
 	.remove = iris_remove,
 	.driver = {
-		.name = "qcom-iris",
+		.name = "sc8180x-iris-dev",
+		.suppress_bind_attrs = true,
 		.of_match_table = iris_dt_match,
 		.pm = &iris_pm_ops,
 	},

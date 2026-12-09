@@ -12,7 +12,33 @@
 #include <linux/videodev2.h>
 
 #include "../platform_internal.h"
+#include "fd_pool.h"
+#include "sc8180x_bringup.h"
 #include "v4l2_decoder.h"
+
+enum iris_fd_mode {
+	IRIS_FD_DEFAULT,
+	IRIS_FD_ONCE,
+	IRIS_FD_RECYCLE,
+};
+
+static enum iris_fd_mode fd_mode(void)
+{
+	const char *mode = getenv("VPU_IRIS_PREOPEN");
+
+	if (!vpu_sc8180x_present())
+		return IRIS_FD_DEFAULT;
+	if (!mode) {
+#ifdef VPU_BOOK_S
+		return IRIS_FD_RECYCLE;
+#else
+		return IRIS_FD_DEFAULT;
+#endif
+	}
+	if (!strcmp(mode, "1"))
+		return IRIS_FD_ONCE;
+	return !strcmp(mode, "recycle") ? IRIS_FD_RECYCLE : IRIS_FD_DEFAULT;
+}
 
 static unsigned int v4l2_codec_format(enum vpu_codec_id codec)
 {
@@ -30,6 +56,11 @@ static unsigned int v4l2_codec_format(enum vpu_codec_id codec)
 static int qcom_iris_supports(const char *device, enum vpu_codec_id codec,
 				 enum vpu_pixel_format format)
 {
+	enum iris_fd_mode mode = fd_mode();
+
+	if (mode != IRIS_FD_DEFAULT)
+		return iris_fd_pool_supports(device, v4l2_codec_format(codec),
+					     (unsigned int)format, mode == IRIS_FD_RECYCLE);
 	return v4l2_dec_supports_output_format(device,
 					       v4l2_codec_format(codec)) &&
 	       v4l2_dec_supports_capture_format(device, (unsigned int)format);
@@ -40,6 +71,27 @@ static char *qcom_iris_discover_device(void)
 	glob_t devices = {0};
 	char *device = NULL;
 
+#ifdef VPU_BOOK_S
+	/* Later VA displays in the GPU sandbox reuse the verified open device. */
+	if (fd_mode() != IRIS_FD_DEFAULT) {
+		device = iris_fd_pool_device();
+		if (device)
+			return device;
+	}
+	if (glob("/sys/bus/platform/devices/aa00000.video-codec/video4linux/video[0-9]*",
+		 0, NULL, &devices) == 0 && devices.gl_pathc == 1) {
+		const char *name = strrchr(devices.gl_pathv[0], '/') + 1;
+		char path[64];
+		int length = snprintf(path, sizeof(path), "/dev/%s", name);
+
+		if (length > 0 && (size_t)length < sizeof(path))
+			device = strdup(path);
+	}
+	globfree(&devices);
+	return device;
+#else
+	if (fd_mode() != IRIS_FD_DEFAULT)
+		return NULL;
 	if (glob("/dev/video[0-9]*", 0, NULL, &devices)) {
 		globfree(&devices);
 		return NULL;
@@ -94,6 +146,7 @@ static char *qcom_iris_discover_device(void)
 	}
 	globfree(&devices);
 	return device;
+#endif
 }
 
 static void *qcom_iris_session_create(void)
@@ -115,6 +168,21 @@ static int qcom_iris_open(void *session, const char *device,
 			     enum vpu_codec_id codec,
 			     enum vpu_pixel_format format)
 {
+	enum iris_fd_mode mode = fd_mode();
+
+	if (mode != IRIS_FD_DEFAULT) {
+		int fd = iris_fd_pool_take(device);
+
+		if (fd < 0) {
+			fprintf(stderr, "[iris-fd] no available handle: %s\n",
+				strerror(-fd));
+			return fd;
+		}
+		return v4l2_dec_open_fd(session, fd, mode == IRIS_FD_RECYCLE,
+					iris_fd_pool_release, device,
+					width, height, v4l2_codec_format(codec),
+					(unsigned int)format);
+	}
 	return v4l2_dec_open(session, device, width, height,
 			     v4l2_codec_format(codec), (unsigned int)format);
 }
@@ -228,6 +296,11 @@ static int qcom_iris_signal_surface_fence(void *session, uint64_t token)
 	return v4l2_dec_signal_surface_fence(session, token);
 }
 
+static int qcom_iris_cancel_surface_fence(void *session, uint64_t token)
+{
+	return v4l2_dec_cancel_surface_fence(session, token);
+}
+
 static void qcom_iris_capture_layout(const void *session,
 					unsigned int *pitch,
 					unsigned int *width,
@@ -271,4 +344,5 @@ const struct vpu_platform_ops qcom_vpu_platform_ops = {
 	.capture_queued = qcom_iris_capture_queued,
 	.attach_surface_fence = qcom_iris_attach_surface_fence,
 	.signal_surface_fence = qcom_iris_signal_surface_fence,
+	.cancel_surface_fence = qcom_iris_cancel_surface_fence,
 };

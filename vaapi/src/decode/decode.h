@@ -25,6 +25,7 @@ struct vpu_platform;
 
 /* ---- Display-level surface registry ---- */
 struct vpu_surfaces *vpu_surfaces_create(void);
+void vpu_surfaces_set_render_fd(struct vpu_surfaces *t, int fd);
 void vpu_surfaces_destroy(struct vpu_surfaces *t);
 int vpu_surfaces_alloc(struct vpu_surfaces *t, VASurfaceID id,
 		     unsigned int width, unsigned int height,

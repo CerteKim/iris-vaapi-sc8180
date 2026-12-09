@@ -149,6 +149,7 @@ int iris_vdec_inst_init(struct iris_inst *inst)
 	f->fmt.pix_mp.height = DEFAULT_HEIGHT;
 	f->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
 	inst->codec = f->fmt.pix_mp.pixelformat;
+ sc_format_init(&inst->sc_format,DEFAULT_WIDTH,DEFAULT_HEIGHT,SC_NEXT_H264);
 	f->fmt.pix_mp.num_planes = 1;
 	f->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
 	f->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
@@ -264,7 +265,19 @@ find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
 
 int iris_vdec_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f)
 {
+ if (inst->core->sc8180x_flexible && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+  if(f->index)return -EINVAL;
+  f->pixelformat=V4L2_PIX_FMT_NV12;f->flags=0;return 0;
+ }
+ if (inst->core->sc8180x_flexible && f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+  if(f->index>1)return -EINVAL;
+  f->pixelformat=f->index?V4L2_PIX_FMT_HEVC:V4L2_PIX_FMT_H264;
+  f->flags=V4L2_FMT_FLAG_COMPRESSED|V4L2_FMT_FLAG_DYN_RESOLUTION;return 0;
+ }
+
 	const struct iris_fmt *fmt;
+	if (inst->core->sc8180x_host_buffers && f->index)
+		return -EINVAL;
 
 	switch (f->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
@@ -298,6 +311,16 @@ int iris_vdec_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	const struct iris_fmt *fmt;
 	struct v4l2_format *f_inst;
 	struct vb2_queue *src_q;
+	if (inst->core->sc8180x_source_change && f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+	    !pixmp->width && !pixmp->height) {
+		pixmp->width = 1280;
+		pixmp->height = 720;
+	}
+	if (inst->core->sc8180x_host_buffers &&
+	    ((pixmp->width|pixmp->height)&1 || pixmp->width > SC_NEXT_MAX_WIDTH || pixmp->height > SC_NEXT_MAX_HEIGHT ||
+	     (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && pixmp->pixelformat != V4L2_PIX_FMT_H264 && pixmp->pixelformat != V4L2_PIX_FMT_HEVC) ||
+	     (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && pixmp->pixelformat != V4L2_PIX_FMT_NV12)))
+		return -EINVAL;
 
 	memset(pixmp->reserved, 0, sizeof(pixmp->reserved));
 	fmt = find_format(inst, pixmp->pixelformat, f->type);
@@ -360,7 +383,13 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	if (vb2_is_busy(q))
 		return -EBUSY;
 
-	iris_vdec_try_fmt(inst, f);
+	if (inst->core->sc8180x_host_buffers) {
+		int ret = iris_vdec_try_fmt(inst, f);
+		if (ret)
+			return ret;
+	} else {
+		iris_vdec_try_fmt(inst, f);
+	}
 
 	switch (f->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
@@ -371,6 +400,8 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 		fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
 		inst->codec = fmt->fmt.pix_mp.pixelformat;
+        if (sc_format_init(&inst->sc_format,f->fmt.pix_mp.width,f->fmt.pix_mp.height,
+            inst->codec == V4L2_PIX_FMT_HEVC ? SC_NEXT_HEVC : SC_NEXT_H264)) return -EINVAL;
 		codec_align = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
 		fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, codec_align);
 		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
@@ -432,6 +463,17 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	default:
 		return -EINVAL;
 	}
+
+ if (inst->core->sc8180x_flexible) {
+  struct sc_decode_format *layout=&inst->sc_format;
+  struct v4l2_pix_format_mplane *capture=&inst->fmt_dst->fmt.pix_mp;
+  capture->width=layout->stride;capture->height=layout->scanlines;
+  capture->plane_fmt[0].bytesperline=layout->stride;capture->plane_fmt[0].sizeimage=layout->capture_size;
+  inst->buffers[BUF_OUTPUT].size=layout->capture_size;
+  inst->fmt_src->fmt.pix_mp.plane_fmt[0].sizeimage=SC_NEXT_INPUT_BYTES;
+  inst->buffers[BUF_INPUT].size=SC_NEXT_INPUT_BYTES;
+  inst->crop.width=layout->width;inst->crop.height=layout->height;
+ }
 	memcpy(f, fmt, sizeof(*fmt));
 
 	return 0;

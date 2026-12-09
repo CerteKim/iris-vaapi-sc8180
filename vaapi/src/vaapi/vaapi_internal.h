@@ -77,6 +77,7 @@ struct vpu_engine {
 };
 
 struct vpu_drv_data {
+	int render_fd;
 	unsigned int config_id;
 	unsigned int context_id;
 	unsigned int surface_id;

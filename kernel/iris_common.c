@@ -10,6 +10,7 @@
 #include "iris_instance.h"
 #include "iris_power.h"
 #include "iris_utils.h"
+#include "iris_sc8180x_boot.h"
 
 #define IRIS1_4K_MBPF			NUM_MBS_PER_FRAME(2160, 3840)
 #define IRIS1_MAX_4K_SESSIONS		3
@@ -209,6 +210,8 @@ int iris_hfi_session_open(struct iris_inst *inst)
 	u64 active_mbpf = 0;
 	u32 active_sessions = 0;
 	int ret;
+	if (core->sc8180x_host_buffers)
+		return core->sc8180x_v4l2_sessions ? iris_sc_v4l2_session_open(inst) : -EOPNOTSUPP;
 
 	if (inst->hfi_session_opened)
 		return 0;
@@ -291,6 +294,8 @@ int iris_hfi_session_close(struct iris_inst *inst)
 	struct iris_core *core = inst->core;
 	bool was_error;
 	int ret, power_ret;
+	if (core->sc8180x_v4l2_sessions)
+		return iris_sc_v4l2_session_close(inst);
 
 	if (!inst->hfi_session_opened) {
 		iris_release_core_load(inst);

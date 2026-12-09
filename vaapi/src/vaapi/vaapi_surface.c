@@ -4,6 +4,7 @@
  * export. */
 
 #include "vaapi_internal.h"
+#include "sc8180x_bringup.h"
 
 VAStatus
 vpu_vaCreateSurfaces(VADriverContextP ctx, int width, int height, int format,
@@ -150,16 +151,16 @@ vpu_vaQuerySurfaceAttributes(VADriverContextP dpy, VAConfigID config,
 		  .value.value.i = VA_FOURCC_NV12 },
 		{ .type = VASurfaceAttribMinWidth,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = 16 },
+		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_flexible()?128:16 },
 		{ .type = VASurfaceAttribMaxWidth,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = 4096 },
+		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_bringup() ? (vpu_sc8180x_flexible()?1920:1280) : 4096 },
 		{ .type = VASurfaceAttribMinHeight,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = 16 },
+		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_flexible()?128:16 },
 		{ .type = VASurfaceAttribMaxHeight,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = 4096 },
+		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_bringup() ? (vpu_sc8180x_flexible()?1088:720) : 4096 },
 	};
 	unsigned int want = ARRAY_SIZE(attrs);
 
@@ -194,6 +195,11 @@ vpu_vaExportSurfaceHandle(VADriverContextP ctx, VASurfaceID surface_id,
 	uint32_t layer_flags;
 	int fd;
 
+        /* This experimental async mode is CPU readback only until the
+         * GPU fence/presentation path is independently verified. */
+        if(vpu_sc8180x_reorder() && !vpu_sc8180x_present())return VA_STATUS_ERROR_UNIMPLEMENTED;
+ if(vpu_sc8180x_present() && (flags & VA_EXPORT_SURFACE_READ_WRITE)!=VA_EXPORT_SURFACE_READ_ONLY)
+  return VA_STATUS_ERROR_INVALID_PARAMETER;
 	if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
 		return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
 	if (!dd || !dd->surfs)

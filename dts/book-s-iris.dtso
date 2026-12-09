@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Clock and power indices are the SC8180X and SM8150 DT binding ABI. */
+#define RPMH_CXO_CLK 0
+#define GCC_VIDEO_AXI0_CLK 225
+#define GCC_VIDEO_AXI1_CLK 226
+#define GCC_VIDEO_AXIC_CLK 227
+#define VIDEO_CC_IRIS_AHB_CLK 0
+#define VIDEO_CC_MVS0_CORE_CLK 2
+#define VIDEO_CC_MVS1_CORE_CLK 3
+#define VIDEO_CC_MVSC_CORE_CLK 4
+#define SC8180X_MMCX 6
+#define VENUS_GDSC 0
+#define VCODEC0_GDSC 1
+#define VCODEC1_GDSC 2
+
+&{/reserved-memory} {
+	video_iova: vpu-diag-iova {
+		iommu-addresses = <&venus 0 0 0 0x25800000>,
+				  <&venus 0 0xe0000000 0 0x20000000>;
+	};
+};
+
+&venus {
+	compatible = "certe,sc8180x-vpu-diag";
+	status = "okay";
+	clocks = <&rpmhcc RPMH_CXO_CLK>,
+		 <&gcc GCC_VIDEO_AXIC_CLK>,
+		 <&gcc GCC_VIDEO_AXI0_CLK>,
+		 <&gcc GCC_VIDEO_AXI1_CLK>,
+		 <&videocc VIDEO_CC_MVSC_CORE_CLK>,
+		 <&videocc VIDEO_CC_MVS0_CORE_CLK>,
+		 <&videocc VIDEO_CC_MVS1_CORE_CLK>,
+		 <&videocc VIDEO_CC_IRIS_AHB_CLK>;
+	clock-names = "video_xo", "axic", "iface", "axi1",
+		      "core", "vcodec0_core", "cvp_core", "ahb";
+	power-domains = <&rpmhpd SC8180X_MMCX>,
+			<&videocc VENUS_GDSC>,
+			<&videocc VCODEC0_GDSC>,
+			<&videocc VCODEC1_GDSC>;
+	power-domain-names = "mmcx", "venus", "vcodec0", "cvp";
+	iommus = <&apps_smmu 0x2300 0x60>;
+	memory-region = <&video_mem>, <&video_iova>;
+	certe,queue-dma;
+	certe,windows-video-sid;
+};

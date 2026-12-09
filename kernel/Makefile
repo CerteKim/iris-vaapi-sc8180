@@ -1,4 +1,10 @@
-qcom-iris-objs += iris_buffer.o \
+qcom-iris-book-s-objs += iris_sc8180x.o \
+             iris_sc8180x_boot.o \
+             iris_sc8180x_bridge.o \
+             iris_sc8180x_async.o \
+             iris_sc8180x_source.o \
+             iris_sc8180x_drain.o \
+             iris_buffer.o \
              iris_common.o \
              iris_core.o \
              iris_ctrls.o \
@@ -26,4 +32,4 @@ qcom-iris-objs += iris_buffer.o \
              iris_vpu_buffer.o \
              iris_vpu_common.o \
 
-obj-$(CONFIG_VIDEO_QCOM_IRIS) += qcom-iris.o
+obj-m += qcom-iris-book-s.o

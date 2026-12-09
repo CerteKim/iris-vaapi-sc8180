@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "h264_params.h"
+#include "sc8180x_bringup.h"
 
 /* ---- RBSP bit writer ---- */
 
@@ -86,11 +87,11 @@ static int br_se(struct br *b)
 	return br_ue(b, &value);
 }
 
-int h264_slice_default_ref_mask(const uint8_t *nal, size_t nal_size,
-				const VAPictureParameterBufferH264 *pic)
+int h264_slice_default_ref_mask_info(const uint8_t *nal, size_t nal_size,
+ const VAPictureParameterBufferH264 *pic, unsigned int *first_mb_out, unsigned int *type_out)
 {
 	struct br b;
-	unsigned int value, slice_type, field_pic = 0;
+	unsigned int value, first_mb, slice_type, field_pic = 0;
 	unsigned int nal_type;
 
 	if (!nal || nal_size < 2 || !pic)
@@ -105,8 +106,16 @@ int h264_slice_default_ref_mask(const uint8_t *nal, size_t nal_size,
 	b.zero_bytes = 0;
 	b.current = 0;
 
-	if (br_ue(&b, &value) || br_ue(&b, &slice_type) ||
+	if (br_ue(&b, &first_mb) || br_ue(&b, &slice_type) ||
 	    br_ue(&b, &value))
+		return -1;
+	/* Parameter sets are rebuilt with PPS id zero. Do not silently feed
+	 * a slice referencing an absent PPS, or accept partitioned slices. */
+	if (first_mb_out)*first_mb_out=first_mb;
+ if (type_out)*type_out=slice_type;
+ if (vpu_sc8180x_flexible() &&
+	    (value || first_mb >= ((unsigned int)pic->picture_width_in_mbs_minus1+1)*((unsigned int)pic->picture_height_in_mbs_minus1+1) || slice_type>9 || (nal_type != 1 && nal_type != 5) ||
+	     (slice_type % 5 != 0 && slice_type % 5 != 2 && !(vpu_sc8180x_reorder() && slice_type%5==1))))
 		return -1;
 	slice_type %= 5;
 	if (pic->seq_fields.bits.chroma_format_idc == 3 &&
@@ -151,6 +160,16 @@ int h264_slice_default_ref_mask(const uint8_t *nal, size_t nal_size,
 	if (value)
 		return 0;
 	return slice_type == 1 ? 3 : 1;
+}
+
+/* Preserve the single-slice serializer API; the multi-slice path checks the
+ * returned raw prefix against each submitted VA slice parameter instead. */
+int h264_slice_default_ref_mask(const uint8_t *nal,size_t nal_size,
+ const VAPictureParameterBufferH264 *pic)
+{
+ unsigned int first_mb=0;
+ int mask=h264_slice_default_ref_mask_info(nal,nal_size,pic,&first_mb,NULL);
+ return vpu_sc8180x_flexible() && first_mb ? -1 : mask;
 }
 
 static void bs_put(struct bs *b, unsigned int val, int n)
@@ -275,6 +294,34 @@ static int level_for_size(unsigned int width, unsigned int height)
 	return 52;
 }
 
+int h264_sc_picture_supported(const VAPictureParameterBufferH264 *pic,
+                             VAProfile profile, unsigned int width,
+                             unsigned int height)
+{
+	int flexible = vpu_sc8180x_flexible();
+
+	if (!pic || !vpu_sc8180x_h264_profile(profile) ||
+	    !vpu_sc8180x_geometry(width, height) ||
+	    pic->picture_width_in_mbs_minus1 != (width + 15) / 16 - 1 ||
+	    pic->picture_height_in_mbs_minus1 != (height + 15) / 16 - 1 ||
+	    !pic->seq_fields.bits.frame_mbs_only_flag ||
+	    pic->pic_fields.bits.field_pic_flag ||
+	    pic->seq_fields.bits.chroma_format_idc != 1 ||
+	    pic->bit_depth_luma_minus8 || pic->bit_depth_chroma_minus8 ||
+	    pic->seq_fields.bits.pic_order_cnt_type == 1 ||
+	    pic->seq_fields.bits.pic_order_cnt_type == 3 ||
+	    (!flexible && pic->seq_fields.bits.pic_order_cnt_type != 2) ||
+	    pic->num_ref_frames > (flexible ? 4 : 1) ||
+	    pic->seq_fields.bits.log2_max_frame_num_minus4 > 12 ||
+	    pic->seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 > 12 ||
+	    (profile == VAProfileH264ConstrainedBaseline &&
+	     pic->pic_fields.bits.entropy_coding_mode_flag) ||
+	    (profile != VAProfileH264High &&
+	     pic->pic_fields.bits.transform_8x8_mode_flag))
+		return 0;
+	return 1;
+}
+
 int h264_build_sps(uint8_t *out, size_t out_size,
 		   const VAPictureParameterBufferH264 *pic, VAProfile profile,
 		   unsigned int display_width, unsigned int display_height)
@@ -286,8 +333,17 @@ int h264_build_sps(uint8_t *out, size_t out_size,
 	unsigned int frame_factor;
 	unsigned int map_units_minus1;
 	int high_profile;
+	int bounded_no_reorder = vpu_sc8180x_bringup();
 
 	if (!out || !pic || pic->seq_fields.bits.pic_order_cnt_type == 1)
+		return -1;
+	/* VA omits the source VUI. The SC codec checks progressive I/P and
+	 * monotonically increasing POC between IDRs, so preserve zero reorder
+	 * with the actual reference bound instead of a level-sized DPB.
+	 * The original bring-up mode retains one reference and POC type 2.
+	 */
+	if (bounded_no_reorder && !h264_sc_picture_supported(pic, profile,
+						 display_width, display_height))
 		return -1;
 	cfi = pic->seq_fields.bits.chroma_format_idc;
 	high_profile = profile_idc(profile) >= 100;
@@ -368,10 +424,28 @@ int h264_build_sps(uint8_t *out, size_t out_size,
 		bs_put(&b, 0, 1);	/* frame_cropping_flag */
 	}
 
-	/* Timing, colour and reorder restrictions are not carried by the VA
-	 * picture buffer.  Decode-order output is selected through V4L2 controls,
-	 * so do not fabricate a VUI here. */
-	bs_put(&b, 0, 1);	/* vui_parameters_present_flag */
+	bs_put(&b, bounded_no_reorder, 1); /* vui_parameters_present_flag */
+	if (bounded_no_reorder) {
+		/* Leave timing, aspect and colour unspecified. Only the explicitly
+		 * checked bring-up decode contract is supplied here. */
+		bs_put(&b, 0, 1); /* aspect_ratio_info_present_flag */
+		bs_put(&b, 0, 1); /* overscan_info_present_flag */
+		bs_put(&b, 0, 1); /* video_signal_type_present_flag */
+		bs_put(&b, 0, 1); /* chroma_loc_info_present_flag */
+		bs_put(&b, 0, 1); /* timing_info_present_flag */
+		bs_put(&b, 0, 1); /* nal_hrd_parameters_present_flag */
+		bs_put(&b, 0, 1); /* vcl_hrd_parameters_present_flag */
+		bs_put(&b, 0, 1); /* pic_struct_present_flag */
+		bs_put(&b, 1, 1); /* bitstream_restriction_flag */
+		bs_put(&b, 1, 1); /* motion_vectors_over_pic_boundaries_flag */
+		bs_ue(&b, 0); /* max_bytes_per_pic_denom: least restrictive */
+		bs_ue(&b, 0); /* max_bits_per_mb_denom */
+		bs_ue(&b, 16); /* log2_max_mv_length_horizontal */
+		bs_ue(&b, 16); /* log2_max_mv_length_vertical */
+		bs_ue(&b, vpu_sc8180x_reorder() && pic->num_ref_frames>1 ? pic->num_ref_frames-1 : 0); /* max_num_reorder_frames */
+		bs_ue(&b, pic->num_ref_frames ? pic->num_ref_frames : 1);
+		/* max_dec_frame_buffering */
+	}
 
 	/* rbsp_stop_one_bit + alignment */
 	bs_put(&b, 1, 1);

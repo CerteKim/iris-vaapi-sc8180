@@ -1097,6 +1097,11 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 	}
 }
 
+void iris_hfi_gen1_process_packet(struct iris_core *core, void *packet)
+{
+	iris_hfi_gen1_handle_response(core, packet);
+}
+
 static void iris_hfi_gen1_flush_debug_queue(struct iris_core *core, u8 *packet)
 {
 	struct hfi_msg_sys_coverage_pkt *pkt;

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "decode_internal.h"
+#include "sc8180x_bringup.h"
 
 static void
 target_ring_reset(struct vpu_decode_ctx *ctx)
@@ -237,6 +238,22 @@ wait_surface_ready(struct vpu_decode_ctx *ctx, VASurfaceID id, int deadline)
 		struct vpu_decoded_frame frame;
 		int changed, ret;
 
+        if(vpu_sc8180x_reorder() && !vpu_sc8180x_present()) {
+         /* Sync holds a lifetime reference. Leave the session mutex while
+          * sleeping so a decoder can submit the future reference that a
+          * B picture needs. All V4L2 I/O remains under the session mutex. */
+         struct timespec pause={.tv_nsec=1000000};
+         pthread_mutex_unlock(&ctx->mutex);
+         nanosleep(&pause,NULL);
+         pthread_mutex_lock(&ctx->mutex);
+         struct vpu_surface *ready=find_surface(ctx,id);
+         if(ready && ready->decoded)return 0;
+         if(!ctx->dec_open)return ctx->fatal_error?ctx->fatal_error:-EIO;
+        }
+        if(vpu_sc8180x_reorder() && !vpu_sc8180x_present() && __atomic_load_n(&ctx->destroying,__ATOMIC_ACQUIRE) && !ctx->eos_sent) {
+         int ended=vpu_decode_flush(ctx);
+         if(ended)return ended;
+        }
 		ret = drain_available(ctx);
 		if (ret)
 			return ret;

@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,9 @@
 #include <linux/dma-heap.h>
 
 #include "decode_internal.h"
+#include "sc8180x_bringup.h"
+#include <drm.h>
+#include <msm_drm.h>
 
 /* Unique identity for every backing and Vulkan capture key. */
 uint64_t g_buffer_serial;
@@ -75,7 +79,7 @@ dma_buf_cpu_sync(int fd, uint64_t flags)
 	return ret;
 }
 
-static void
+static int
 surface_fill_black(int fd, void *map, unsigned int pitch,
 		   unsigned int height, unsigned int fourcc)
 {
@@ -85,6 +89,7 @@ surface_fill_black(int fd, void *map, unsigned int pitch,
 
 	sync_started = dma_buf_cpu_sync(fd,
 		DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0;
+ if(vpu_sc8180x_present() && !sync_started)return -errno;
 	if (fourcc == VPU_PIXEL_FORMAT_P010) {
 		uint16_t *pixels = map;
 		size_t i;
@@ -99,9 +104,9 @@ surface_fill_black(int fd, void *map, unsigned int pitch,
 		memset(map, 16, luma_size);
 		memset((uint8_t *)map + luma_size, 128, total_size - luma_size);
 	}
-	if (sync_started)
-		(void)dma_buf_cpu_sync(fd,
-			DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+	if (sync_started && dma_buf_cpu_sync(fd,
+			DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)<0 && vpu_sc8180x_present())return -errno;
+ return 0;
 }
 
 unsigned int
@@ -113,11 +118,79 @@ surface_pitch(unsigned int width, unsigned int fourcc)
 	return ALIGN_TO(width * bytes, alignment);
 }
 
+/* Stage100: END the CPU cache transaction before releasing consumers. A failed
+ * generation is cancelled, never advertised as a successful image. */
+int
+surface_cancel_write(struct vpu_platform_session *session, struct vpu_surface *s)
+{
+ int ret=0, terminal=0;
+ if(s->write_started && dma_buf_cpu_sync(s->bfd,DMA_BUF_SYNC_END|DMA_BUF_SYNC_WRITE)<0)
+  ret=-errno;
+ s->write_started=0;
+ if(s->fence_token) {
+  terminal=vpu_platform_session_cancel_surface_fence(session,s->fence_token);
+  if(!terminal)s->fence_token=0;
+ }
+ s->decoded=0;s->present_write_failed=1;
+ return ret?ret:terminal;
+}
+
+/* The kernel checks token order for the lifetime of the V4L2 file. A file
+ * can span several VA contexts, each with its own picture sequence.
+ */
+static _Atomic uint64_t present_token;
+
+int
+surface_begin_present_write(struct vpu_platform_session *session, struct vpu_surface *s)
+{
+	uint64_t previous, token;
+	int ret;
+
+	if (s->present_write_failed)
+		return -EIO;
+	if (s->write_started || s->fence_token)
+		return -EBUSY;
+
+	previous = atomic_load_explicit(&present_token, memory_order_relaxed);
+	do {
+		if (previous == UINT64_MAX)
+			return -EOVERFLOW;
+		token = previous + 1;
+	} while (!atomic_compare_exchange_weak_explicit(&present_token, &previous, token,
+						       memory_order_relaxed, memory_order_relaxed));
+
+	/* START waits implicit writers. Publish our fence after that wait. */
+	if (dma_buf_cpu_sync(s->bfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) < 0) {
+		s->present_write_failed = 1;
+		return -errno;
+	}
+	s->write_started = 1;
+	ret = vpu_platform_session_attach_surface_fence(session, s->bfd, token);
+	if (ret) {
+		DBG("[surf] present fence attach failed token=%llu ret=%d\n",
+		    (unsigned long long)token, ret);
+		surface_cancel_write(session, s);
+		return ret;
+	}
+	s->fence_token = token;
+	return 0;
+}
+
 int
 surface_finish_write(struct vpu_platform_session *session, struct vpu_surface *s)
 {
 	int ret = 0;
 
+ if(vpu_sc8180x_present()) {
+  if(s->present_write_failed || !s->write_started || !s->fence_token)return -EIO;
+  if(dma_buf_cpu_sync(s->bfd,DMA_BUF_SYNC_END|DMA_BUF_SYNC_WRITE)<0) {
+   ret=-errno;surface_cancel_write(session,s);return ret;
+  }
+  s->write_started=0;
+  ret=vpu_platform_session_signal_surface_fence(session,s->fence_token);
+  if(ret){surface_cancel_write(session,s);return ret;}
+  s->fence_token=0;return 0;
+ }
 	if (s->write_started &&
 	    dma_buf_cpu_sync(s->bfd,
 			     DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) < 0)
@@ -172,6 +245,8 @@ static void surface_stamp(struct vpu_surface *s, uint64_t serial);
 void
 surfaces_mark_decoded(struct vpu_decode_ctx *ctx, struct vpu_surface *s)
 {
+ if(vpu_sc8180x_present() && (s->present_write_failed || s->write_started || s->fence_token))return;
+ if(vpu_sc8180x_reorder())pthread_mutex_lock(&ctx->surfs->owner_mutex);
 	s->decoded = 1;
 	s->queued = 1;
 	s->owner = ctx;
@@ -187,6 +262,7 @@ surfaces_mark_decoded(struct vpu_decode_ctx *ctx, struct vpu_surface *s)
 		    (unsigned long long)serial, s->id,
 		    (unsigned long long)ctx->surfs->epoch);
 	}
+ if(vpu_sc8180x_reorder())pthread_mutex_unlock(&ctx->surfs->owner_mutex);
 }
 
 static int
@@ -210,7 +286,7 @@ surface_stamp(struct vpu_surface *s, uint64_t serial)
 	unsigned int pitch = surface_pitch(s->sw, s->fourcc);
 	int sync;
 
-	if (!cell || !frame_stamp_enabled())
+	if (vpu_sc8180x_present() || !cell || !frame_stamp_enabled())
 		return;
 	sync = dma_buf_cpu_sync(s->bfd,
 			       DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0;
@@ -230,13 +306,14 @@ struct vpu_surface *
 surfs_find(struct vpu_surfaces *t, VASurfaceID id)
 {
 	int i;
-
+ struct vpu_surface *found=NULL;
 	if (!t)
 		return NULL;
+ if(vpu_sc8180x_reorder())pthread_mutex_lock(&t->owner_mutex);
 	for (i = 0; i < t->n; i++)
-		if (t->s[i].id == id)
-			return &t->s[i];
-	return NULL;
+		if (t->s[i].id == id){found=&t->s[i];break;}
+ if(vpu_sc8180x_reorder())pthread_mutex_unlock(&t->owner_mutex);
+ return found;
 }
 
 struct vpu_surface *
@@ -257,6 +334,7 @@ surface_copy(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 	unsigned int row_bytes = s->sw * (s->fourcc == VPU_PIXEL_FORMAT_P010 ? 2 : 1);
 	int rectangular;
 
+ if(vpu_sc8180x_present() && (!src || s->present_write_failed || !s->write_started || !s->fence_token))return -EIO;
 	vpu_platform_session_capture_layout(ctx->session, &pitch, &width, &height);
 	rectangular = pitch != dst_pitch || ALIGN_TO(height, 32) != ALIGN_TO(s->sh, 32);
 	if (rectangular && (!src || s->sw > width || s->sh > height ||
@@ -422,12 +500,49 @@ vpu_decode_vp9_predecessor(struct vpu_decode_ctx *ctx,
 
 /* ---- Display-level surface registry ---- */
 
+/* Cached coherent GEM is real DMA-BUF storage on kernels without DMA heaps.
+ * Never substitute a plain memfd for a browser-importable surface.
+ */
+static int msm_surface_alloc(int fd, unsigned int size)
+{
+	struct drm_msm_gem_new allocation = { .size = size, .flags = 0x080000 };
+	struct drm_prime_handle prime = { .flags = DRM_CLOEXEC | DRM_RDWR, .fd = -1 };
+	struct drm_gem_close release = {0};
+	if (fd < 0) { errno = ENODEV; return -1; }
+	if (ioctl(fd, DRM_IOCTL_MSM_GEM_NEW, &allocation) < 0) {
+		if (errno != EINVAL && errno != EOPNOTSUPP) return -1;
+		allocation.flags = MSM_BO_WC;
+		if (ioctl(fd, DRM_IOCTL_MSM_GEM_NEW, &allocation) < 0) return -1;
+	}
+	prime.handle = allocation.handle;
+	release.handle = allocation.handle;
+	int ret = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
+	int saved = errno;
+	if (ioctl(fd, DRM_IOCTL_GEM_CLOSE, &release) < 0) {
+		if (prime.fd >= 0) close(prime.fd);
+		return -1;
+	}
+	if (ret < 0) { errno = saved; return -1; }
+	return prime.fd;
+}
+
+void vpu_surfaces_set_render_fd(struct vpu_surfaces *t, int fd)
+{
+	if (t) t->render_fd = fd;
+}
+
 struct vpu_surfaces *
 vpu_surfaces_create(void)
 {
 	struct vpu_surfaces *t = calloc(1, sizeof(*t));
+	if (t) {
+  pthread_mutexattr_t attr;
+  t->render_fd=-1;pthread_mutexattr_init(&attr);
+  pthread_mutexattr_settype(&attr,PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&t->owner_mutex,&attr);pthread_mutexattr_destroy(&attr);
+ }
 
-	if (t && getenv("VPU_VULKAN_COPY"))
+	if (t && !vpu_sc8180x_present() && getenv("VPU_VULKAN_COPY"))
 		t->vk_copy = vpu_vk_copy_create();
 	return t;
 }
@@ -451,18 +566,19 @@ vpu_surfaces_destroy(struct vpu_surfaces *t)
 					    s->backing_serial);
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
-			surface_finish_write(s->owner->session, s);
+			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));
 		munmap(t->s[i].bmap, t->s[i].bsize);
 		close(t->s[i].bfd);
 		if (s->owner)
 			pthread_mutex_unlock(&s->owner->mutex);
 	}
 	vpu_vk_copy_destroy(t->vk_copy);
+ pthread_mutex_destroy(&t->owner_mutex);
 	free(t);
 }
 
-int
-vpu_surfaces_alloc(struct vpu_surfaces *t, VASurfaceID id,
+static int
+surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 		 unsigned int width, unsigned int height, unsigned int fourcc)
 {
 	struct vpu_surface *s;
@@ -480,6 +596,10 @@ vpu_surfaces_alloc(struct vpu_surfaces *t, VASurfaceID id,
 	 * Size with the negotiated linear NV12/P010 layout (128-byte
 	 * NV12 stride, 256-byte P010 stride, 32-aligned luma height). */
 	size = surface_pitch(width, fourcc) * ALIGN_TO(height, 32) * 3 / 2;
+	/* V4L2's NV12 allocation includes final page padding (e.g. VGA).
+	 * Retain that capacity in the stable PRIME backing as well. */
+	if (vpu_sc8180x_flexible())
+		size = ALIGN_TO(size, 4096);
 	DBG("[surf] id=%u size=%u w=%u h=%u fourcc=%#x\n",
 	    id, size, width, height, fourcc);
 	heap = open("/dev/dma_heap/system", O_RDWR);
@@ -487,10 +607,15 @@ vpu_surfaces_alloc(struct vpu_surfaces *t, VASurfaceID id,
 		bfd = dma_heap_alloc(heap, size);
 		close(heap);
 	} else {
+		if (vpu_sc8180x_bringup()) {
+			bfd = msm_surface_alloc(t->render_fd, size);
+			DBG("[surf] MSM PRIME backing fd=%d size=%u\n", bfd, size);
+		} else {
 		fprintf(stderr, "[surf] dma_heap unavailable (%s); "
 			"using memfd backing (not GPU-importable)\n",
 			strerror(errno));
 		bfd = memfd_alloc(size);
+		}
 	}
 	if (bfd < 0) {
 		perror("[surf] alloc backing");
@@ -525,6 +650,16 @@ vpu_surfaces_alloc(struct vpu_surfaces *t, VASurfaceID id,
 	return 0;
 }
 
+int
+vpu_surfaces_alloc(struct vpu_surfaces *t,VASurfaceID id,unsigned int width,unsigned int height,unsigned int fourcc)
+{
+ int ret;
+ if(vpu_sc8180x_reorder() && t)pthread_mutex_lock(&t->owner_mutex);
+ ret=surfaces_alloc_impl(t,id,width,height,fourcc);
+ if(vpu_sc8180x_reorder() && t)pthread_mutex_unlock(&t->owner_mutex);
+ return ret;
+}
+
 void
 vpu_surfaces_free(struct vpu_surfaces *t, VASurfaceID id)
 {
@@ -546,7 +681,7 @@ vpu_surfaces_free(struct vpu_surfaces *t, VASurfaceID id)
 					    s->backing_serial);
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
-			surface_finish_write(s->owner->session, s);
+			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));
 		munmap(s->bmap, s->bsize);
 		close(s->bfd);
 		if (s->owner)
@@ -588,21 +723,43 @@ surface_layout(const struct vpu_surface *s, unsigned int *pitch,
 	*height = h;
 }
 
-static void
+static int
 surface_initialize(struct vpu_surface *s)
 {
 	unsigned int pitch, width, height;
 
 	if (s->initialized)
-		return;
+		return 0;
 	surface_layout(s, &pitch, &width, &height);
-	surface_fill_black(s->bfd, s->bmap, pitch, height, s->fourcc);
-	s->initialized = 1;
+	int ret=surface_fill_black(s->bfd, s->bmap, pitch, height, s->fourcc);
+ if(ret)
+  return ret;
+ s->initialized = 1;
+ return 0;
 }
 
 int
 vpu_surfaces_sync(struct vpu_surfaces *t, VASurfaceID id)
 {
+ if(vpu_sc8180x_reorder()) {
+  struct vpu_decode_ctx *owner;
+  int result;
+  pthread_mutex_lock(&t->owner_mutex);
+  struct vpu_surface *surface=surfs_find(t,id);
+  if(!surface){pthread_mutex_unlock(&t->owner_mutex);return -EINVAL;}
+  if(vpu_sc8180x_present() && surface->present_write_failed){pthread_mutex_unlock(&t->owner_mutex);return -EIO;}
+  if(!surface->queued || surface->decoded){pthread_mutex_unlock(&t->owner_mutex);return 0;}
+  owner=surface->owner;
+  if(!owner){pthread_mutex_unlock(&t->owner_mutex);return -EIO;}
+  pthread_mutex_lock(&owner->lifetime_mutex);owner->sync_refs++;pthread_mutex_unlock(&owner->lifetime_mutex);
+  pthread_mutex_unlock(&t->owner_mutex);
+  result=vpu_decode_sync(owner,id);
+  pthread_mutex_lock(&owner->lifetime_mutex);
+  if(!--owner->sync_refs)pthread_cond_broadcast(&owner->lifetime_changed);
+  pthread_mutex_unlock(&owner->lifetime_mutex);
+  return result;
+ }
+
 	struct vpu_surface *s = surfs_find(t, id);
 
 	/* Never-queued and already-decoded surfaces succeed without
@@ -635,6 +792,9 @@ vpu_surfaces_ready(struct vpu_surfaces *t, VASurfaceID id)
 {
 	struct vpu_surface *s = surfs_find(t, id);
 
+	if(vpu_sc8180x_reorder()) {
+  pthread_mutex_lock(&t->owner_mutex);int ready=s?s->decoded:0;pthread_mutex_unlock(&t->owner_mutex);return ready;
+ }
 	return s ? s->decoded : 0;
 }
 
@@ -656,10 +816,14 @@ vpu_surfaces_export(struct vpu_surfaces *t, VASurfaceID id, int *fd,
 
 	if (!s)
 		return -1;
+ if(vpu_sc8180x_present()) {
+  if(vpu_surfaces_sync(t,id))return -1;
+  if(s->present_write_failed || s->write_started || s->fence_token || (s->generation && !s->decoded))return -1;
+ }
 	/* VA surface contents are not observable until export/derive/get-image.
 	 * Keep decode-only pools lazy so allocating dozens of 4K P010 surfaces
 	 * does not write gigabytes of neutral-black pixels that no client reads. */
-	surface_initialize(s);
+	if(surface_initialize(s))return -EIO;
 	surface_layout(s, &p, &w, &h);
 	/* vaExportSurfaceHandle transfers ownership of every returned object
 	 * fd to the caller.  Keep the driver's backing fd private: Chrome
@@ -692,7 +856,7 @@ surfaces_buffer(struct vpu_surfaces *t, VASurfaceID id, void **mem,
 	if (!s)
 		return -1;
 	if (initialize)
-		surface_initialize(s);
+		if(surface_initialize(s))return -EIO;
 	surface_layout(s, &p, &w, &h);
 	*mem = s->bmap;
 	*pitch = p;

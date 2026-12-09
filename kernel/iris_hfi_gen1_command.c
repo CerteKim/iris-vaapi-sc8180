@@ -206,10 +206,50 @@ static int iris_hfi_gen1_sys_pc_prep(struct iris_core *core)
 	return iris_hfi_queue_cmd_write_locked(core, &pkt, pkt.hdr.size);
 }
 
+static int iris_hfi_gen1_session_open_packet(struct iris_inst *inst,
+					    struct hfi_session_open_pkt *packet)
+{
+	u32 codec;
+	if (inst->state != IRIS_INST_DEINIT)
+		return -EALREADY;
+	switch (inst->codec) {
+	case V4L2_PIX_FMT_H264:
+		codec = HFI_VIDEO_CODEC_H264;
+		break;
+	case V4L2_PIX_FMT_HEVC:
+		codec = HFI_VIDEO_CODEC_HEVC;
+		break;
+	case V4L2_PIX_FMT_VP9:
+		codec = HFI_VIDEO_CODEC_VP9;
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (!inst->session_id || (inst->domain != DECODER && inst->domain != ENCODER))
+		return -EINVAL;
+	packet->shdr.hdr.size = sizeof(*packet);
+	packet->shdr.hdr.pkt_type = HFI_CMD_SYS_SESSION_INIT;
+	packet->shdr.session_id = inst->session_id;
+	packet->session_domain = inst->domain == DECODER ? HFI_SESSION_TYPE_DEC : HFI_SESSION_TYPE_ENC;
+	packet->session_codec = codec;
+	return 0;
+}
+
+/* Board adapter holds core->lock and power. No SM8150 power properties, PM,
+ * synchronous waiting or implicit recovery in this transport entry point.
+ */
+int iris_hfi_gen1_session_open_locked(struct iris_inst *inst)
+{
+	struct hfi_session_open_pkt packet;
+	int ret = iris_hfi_gen1_session_open_packet(inst, &packet);
+	if (ret)
+		return ret;
+	return iris_hfi_queue_cmd_write_locked(inst->core, &packet, packet.shdr.hdr.size);
+}
+
 static int iris_hfi_gen1_session_open(struct iris_inst *inst)
 {
 	struct hfi_session_open_pkt packet;
-	u32 codec = 0;
 	int ret;
 
 	if (inst->state != IRIS_INST_DEINIT)
@@ -238,28 +278,9 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
 			return ret;
 	}
 
-	switch (inst->codec) {
-	case V4L2_PIX_FMT_H264:
-		codec = HFI_VIDEO_CODEC_H264;
-		break;
-	case V4L2_PIX_FMT_HEVC:
-		codec = HFI_VIDEO_CODEC_HEVC;
-		break;
-	case V4L2_PIX_FMT_VP9:
-		codec = HFI_VIDEO_CODEC_VP9;
-		break;
-	}
-
-	packet.shdr.hdr.size = sizeof(struct hfi_session_open_pkt);
-	packet.shdr.hdr.pkt_type = HFI_CMD_SYS_SESSION_INIT;
-	packet.shdr.session_id = inst->session_id;
-
-	if (inst->domain == DECODER)
-		packet.session_domain = HFI_SESSION_TYPE_DEC;
-	else
-		packet.session_domain = HFI_SESSION_TYPE_ENC;
-
-	packet.session_codec = codec;
+	ret = iris_hfi_gen1_session_open_packet(inst, &packet);
+	if (ret)
+		return ret;
 
 	reinit_completion(&inst->completion);
 
@@ -286,6 +307,13 @@ static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
 
 	return iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
+}
+
+int iris_hfi_gen1_session_close_locked(struct iris_inst *inst)
+{
+	struct hfi_session_pkt packet;
+	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
+	return iris_hfi_queue_cmd_write_locked(inst->core, &packet, packet.shdr.hdr.size);
 }
 
 static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)

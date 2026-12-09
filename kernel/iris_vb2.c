@@ -5,6 +5,7 @@
 
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/sizes.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
@@ -15,6 +16,7 @@
 #include "iris_vdec.h"
 #include "iris_venc.h"
 #include "iris_power.h"
+#include "iris_sc8180x_boot.h"
 
 /*
  * On SM8150 Venus (VIDEO.IR.1.2) the firmware validates OUTPUT/OUTPUT2
@@ -199,6 +201,24 @@ int iris_vb2_buf_init(struct vb2_buffer *vb2)
 	return 0;
 }
 
+static int iris_host_queue_setup(struct iris_inst *inst, struct vb2_queue *q,
+				unsigned int *num_buffers, unsigned int *num_planes,
+				unsigned int sizes[])
+{
+	struct v4l2_format *f = V4L2_TYPE_IS_OUTPUT(q->type) ? inst->fmt_src : inst->fmt_dst;
+	u32 size = f->fmt.pix_mp.plane_fmt[0].sizeimage;
+	u32 limit = SZ_8M;
+	if (inst->domain != DECODER || (inst->codec != V4L2_PIX_FMT_H264 && inst->codec != V4L2_PIX_FMT_HEVC) ||
+	    inst->fmt_dst->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 ||
+	    !*num_buffers || *num_buffers > 4 || !size || size > limit)
+		return -EINVAL;
+	if (*num_planes && (*num_planes != 1 || sizes[0] < size))
+		return -EINVAL;
+	*num_planes = 1;
+	sizes[0] = size;
+	return 0;
+}
+
 int iris_vb2_queue_setup(struct vb2_queue *q,
 			 unsigned int *num_buffers, unsigned int *num_planes,
 			 unsigned int sizes[], struct device *alloc_devs[])
@@ -222,6 +242,12 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 
 	core = inst->core;
 	f = V4L2_TYPE_IS_OUTPUT(q->type) ? inst->fmt_src : inst->fmt_dst;
+	if (core->sc8180x_host_buffers) {
+		ret = iris_host_queue_setup(inst, q, num_buffers, num_planes, sizes);
+		if (!ret && core->sc8180x_v4l2_sessions)
+			ret = iris_hfi_session_open(inst);
+		goto unlock;
+	}
 
 	/*
 	 * FFmpeg's v4l2m2m-copy path maps CAPTURE buffers into the CPU and
@@ -312,6 +338,10 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	int ret = 0;
 
 	inst = vb2_get_drv_priv(q);
+	if (inst->core->sc8180x_host_streaming)
+		return 0;
+	if (inst->core->sc8180x_host_buffers)
+		return -EOPNOTSUPP;
 
 	mutex_lock(&inst->lock);
 	if (inst->state == IRIS_INST_ERROR) {
@@ -397,6 +427,17 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 	int ret = 0;
 
 	inst = vb2_get_drv_priv(q);
+	if (inst->core->sc8180x_host_buffers) {
+		/* EOS work can run after m2m's image job has finished, so job_abort
+		 * alone does not cover streamoff. Quiesce both workers first.
+		 */
+		if (inst->core->sc8180x_async_drain)
+			iris_sc_v4l2_cancel_frame(inst);
+		mutex_lock(&inst->lock);
+		iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+		mutex_unlock(&inst->lock);
+		return;
+	}
 
 	if (V4L2_TYPE_IS_CAPTURE(q->type) && inst->state == IRIS_INST_INIT) {
 		iris_release_core_load(inst);
@@ -435,6 +476,15 @@ int iris_vb2_buf_prepare(struct vb2_buffer *vb)
 			vbuf->field = V4L2_FIELD_NONE;
 		if (vbuf->field != V4L2_FIELD_NONE)
 			return -EINVAL;
+	}
+
+	if (inst->core->sc8180x_host_buffers) {
+		struct v4l2_format *f = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
+					inst->fmt_src : inst->fmt_dst;
+
+		if (vb2_plane_size(vb, 0) < f->fmt.pix_mp.plane_fmt[0].sizeimage)
+			return -EINVAL;
+		return 0;
 	}
 
 	if (!(inst->sub_state & IRIS_INST_SUB_DRC)) {
@@ -530,6 +580,9 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 	}
 
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
+
+	if (inst->core->sc8180x_host_streaming)
+		goto exit;
 
 	if (inst->domain == DECODER)
 		ret = iris_vdec_qbuf(inst, vbuf);

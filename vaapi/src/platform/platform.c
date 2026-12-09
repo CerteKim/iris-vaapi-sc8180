@@ -323,3 +323,9 @@ int vpu_platform_session_signal_surface_fence(struct vpu_platform_session *sessi
 {
 	return SESSION_CALL(session, signal_surface_fence, token);
 }
+
+int vpu_platform_session_cancel_surface_fence(struct vpu_platform_session *session,
+				     uint64_t token)
+{
+	return SESSION_CALL(session, cancel_surface_fence, token);
+}

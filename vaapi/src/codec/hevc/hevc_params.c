@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "hevc_params.h"
+#include "sc8180x_bringup.h"
 
 struct bs {
 	uint8_t *buf;
@@ -232,6 +233,7 @@ hevc_reorder_pics(const VAPictureParameterBufferHEVC *pic)
 	/* VA-API does not expose sps_max_num_reorder_pics.  Keep it bounded by
 	 * the advertised DPB size; two is sufficient for the common hierarchical
 	 * B-frame streams accepted by the supported stateful firmware. */
+	if(vpu_sc8180x_flexible() && !vpu_sc8180x_reorder())return 0;
 	return pic->sps_max_dec_pic_buffering_minus1 < 2 ?
 		pic->sps_max_dec_pic_buffering_minus1 : 2;
 }

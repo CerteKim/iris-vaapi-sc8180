@@ -14,6 +14,7 @@ struct iris_surface_fence_cmd {
 
 #define IRIS_SURFACE_FENCE_ATTACH	1
 #define IRIS_SURFACE_FENCE_SIGNAL	2
+#define IRIS_SURFACE_FENCE_CANCEL	3
 #define VIDIOC_IRIS_SURFACE_FENCE \
 	_IOW('V', BASE_VIDIOC_PRIVATE, struct iris_surface_fence_cmd)
 

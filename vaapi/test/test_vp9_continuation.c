@@ -22,6 +22,12 @@ int vpu_platform_session_signal_surface_fence(struct vpu_platform_session *sessi
 	return 0;
 }
 
+int vpu_platform_session_cancel_surface_fence(struct vpu_platform_session *session,
+	uint64_t token)
+{
+	return 0;
+}
+
 int main(void)
 {
 	struct vpu_surfaces surfaces = {0};

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "decode_internal.h"
+#include "sc8180x_bringup.h"
 
 static int
 finish_vk_copy(struct vpu_decode_ctx *ctx, unsigned int index, int wait)
@@ -217,6 +218,6 @@ finish_pending_writes(struct vpu_decode_ctx *ctx)
 		struct vpu_surface *s = &ctx->surfs->s[i];
 
 		if (s->owner == ctx && (s->write_started || s->fence_token))
-			surface_finish_write(ctx->session, s);
+			(vpu_sc8180x_present()?surface_cancel_write(ctx->session,s):surface_finish_write(ctx->session,s));
 	}
 }
