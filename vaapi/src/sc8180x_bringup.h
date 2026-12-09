@@ -32,9 +32,30 @@ static inline int vpu_sc8180x_present(void)
 {
  const char *mode=vpu_sc8180x_mode();return mode && !strcmp(mode,"4");
 }
+static inline unsigned int vpu_sc8180x_max_width(void)
+{
+#ifdef VPU_BOOK_S
+    if (vpu_sc8180x_present())
+        return 4096;
+#endif
+    return vpu_sc8180x_flexible() ? 1920 : 1280;
+}
+
+static inline unsigned int vpu_sc8180x_max_height(void)
+{
+#ifdef VPU_BOOK_S
+    if (vpu_sc8180x_present())
+        return 4096;
+#endif
+    return vpu_sc8180x_flexible() ? 1088 : 720;
+}
+
 static inline int vpu_sc8180x_geometry(unsigned int w,unsigned int h)
 {
- return vpu_sc8180x_flexible() ? w>=128 && h>=128 && w<=1920 && h<=1088 && !((w|h)&1) : w==1280 && h==720;
+ return vpu_sc8180x_flexible() ?
+        w>=96 && h>=96 && w<=vpu_sc8180x_max_width() && h<=vpu_sc8180x_max_height() && !((w|h)&1) &&
+        (unsigned long long)((w+15)/16)*((h+15)/16)<=36864ull :
+        w==1280 && h==720;
 }
 static inline int vpu_sc8180x_h264_profile(VAProfile profile)
 {

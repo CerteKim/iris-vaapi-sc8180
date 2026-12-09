@@ -17,7 +17,7 @@
 struct sc_pipe_entry {
  unsigned long long stamp;
  unsigned int token, slot, kind;
- unsigned char ack, ready, delivered;
+ unsigned char ack, ready, delivered, hidden_subframes;
 };
 struct sc_pipe {
  struct sc_pipe_entry entry[SC_PIPE_CREDITS];
@@ -54,6 +54,16 @@ static inline int sc_pipe_ack(struct sc_pipe *p,unsigned int token)
  if(!e || e->ack)return -EPROTO;
  e->ack=1;p->acked++;
  if(e->delivered){e->token=0;p->active--;}
+ return 0;
+}
+static inline int sc_pipe_hidden_subframe(struct sc_pipe *p, unsigned int token)
+{
+ struct sc_pipe_entry *e = sc_pipe_find(p, token);
+
+ /* A VP9 superframe has at most eight subframes, including its visible one. */
+ if (!e || e->ready || e->delivered || e->hidden_subframes == 7)
+  return -EPROTO;
+ e->hidden_subframes++;
  return 0;
 }
 static inline int sc_pipe_output(struct sc_pipe *p,unsigned int token,unsigned int slot,unsigned int kind)

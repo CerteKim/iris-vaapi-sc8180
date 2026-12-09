@@ -264,7 +264,11 @@ wait_surface_ready(struct vpu_decode_ctx *ctx, VASurfaceID id, int deadline)
 		if (s && s->decoded)
 			return 0;
 
+		uint64_t poll_start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
+
 		ret = vpu_platform_session_poll_capture(ctx->session, 20);
+		if (ctx->stats_enabled)
+			ctx->stats_ready_poll_ns += vpu_monotonic_ns() - poll_start;
 		if (ret < 0)
 			return ret;
 		if (!ret)

@@ -22,8 +22,11 @@ vpu_profile_fourcc(VAProfile profile)
 unsigned int
 vpu_profile_rt_format(VAProfile profile)
 {
+	/* Chrome 156 probes HEVC Main 10 with VA_RT_FORMAT_YUV420. Advertise
+	 * that bit too; queried surfaces still use the P010 fourcc. */
 	return vpu_profile_is_10bit(profile) ?
-		VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+		(VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10) :
+		VA_RT_FORMAT_YUV420;
 }
 
 int
@@ -41,12 +44,24 @@ vpu_profile_codec(VAProfile profile)
 	return codec;
 }
 
+void
+vpu_profile_max_dimensions(VAProfile profile, unsigned int *width,
+			   unsigned int *height)
+{
+	*width = vpu_sc8180x_bringup() ? vpu_sc8180x_max_width() : 4096;
+	*height = vpu_sc8180x_bringup() ? vpu_sc8180x_max_height() : 4096;
+}
+
 int
 vpu_profile_supported(struct vpu_drv_data *dd, VAProfile profile)
 {
 	enum vpu_pixel_format format;
 
-	if (vpu_sc8180x_bringup() && !vpu_sc8180x_h264_profile(profile) && !(vpu_sc8180x_flexible() && profile == VAProfileHEVCMain))
+	if (vpu_sc8180x_bringup() && !vpu_sc8180x_h264_profile(profile) &&
+	    !(vpu_sc8180x_flexible() && profile == VAProfileHEVCMain) &&
+	    !(vpu_sc8180x_present() && profile == VAProfileHEVCMain10) &&
+	    !(vpu_sc8180x_present() && (profile == VAProfileVP9Profile0 ||
+				       profile == VAProfileVP9Profile2)))
 		return 0;
 	if (!vpu_profile_known(profile) || !dd || !dd->platform)
 		return 0;
@@ -115,6 +130,7 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
 			   int num_attribs)
 {
 	struct vpu_drv_data *dd;
+	unsigned int max_width, max_height;
 	int i;
 
 	if (entrypoint != VAEntrypointVLD)
@@ -126,6 +142,7 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
 		return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 	if (num_attribs < 0 || (num_attribs && !attrib_list))
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	vpu_profile_max_dimensions(profile, &max_width, &max_height);
 	for (i = 0; i < num_attribs; i++) {
 		switch (attrib_list[i].type) {
 		case VAConfigAttribRTFormat:
@@ -135,9 +152,10 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
 			attrib_list[i].value = 0;
 			break;
 		case VAConfigAttribMaxPictureWidth:
+			attrib_list[i].value = max_width;
+			break;
 		case VAConfigAttribMaxPictureHeight:
-			attrib_list[i].value = vpu_sc8180x_bringup() ?
-				(attrib_list[i].type == VAConfigAttribMaxPictureWidth ? (vpu_sc8180x_flexible()?1920:1280) : (vpu_sc8180x_flexible()?1088:720)) : 4096;
+			attrib_list[i].value = max_height;
 			break;
 		default:
 			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;

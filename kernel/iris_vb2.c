@@ -196,7 +196,8 @@ int iris_vb2_buf_init(struct vb2_buffer *vb2)
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb2);
 	struct iris_buffer *buf = to_iris_buffer(vbuf);
 
-	buf->device_addr = vb2_dma_contig_plane_dma_addr(vb2, 0);
+	buf->device_addr = vb2->vb2_queue->mem_ops == &vb2_dma_contig_memops ?
+			   vb2_dma_contig_plane_dma_addr(vb2, 0) : 0;
 
 	return 0;
 }
@@ -207,10 +208,11 @@ static int iris_host_queue_setup(struct iris_inst *inst, struct vb2_queue *q,
 {
 	struct v4l2_format *f = V4L2_TYPE_IS_OUTPUT(q->type) ? inst->fmt_src : inst->fmt_dst;
 	u32 size = f->fmt.pix_mp.plane_fmt[0].sizeimage;
-	u32 limit = SZ_8M;
-	if (inst->domain != DECODER || (inst->codec != V4L2_PIX_FMT_H264 && inst->codec != V4L2_PIX_FMT_HEVC) ||
-	    inst->fmt_dst->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 ||
-	    !*num_buffers || *num_buffers > 4 || !size || size > limit)
+	u32 capture_format = inst->sc_format.bit_depth == 10 ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
+
+	if (inst->domain != DECODER ||
+	    inst->fmt_dst->fmt.pix_mp.pixelformat != capture_format ||
+	    !*num_buffers || *num_buffers > 4 || !size || size > SC_NEXT_MAX_ALLOCATION)
 		return -EINVAL;
 	if (*num_planes && (*num_planes != 1 || sizes[0] < size))
 		return -EINVAL;

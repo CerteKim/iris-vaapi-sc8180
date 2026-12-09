@@ -84,6 +84,8 @@ enum domain_type {
 
 struct iris_core {
  bool sc8180x_flexible;
+ u32 sc8180x_test_vpx;
+ bool sc8180x_test_10bit;
  bool sc8180x_reorder;
  bool sc8180x_present;
  struct sc_decode_format sc_format;

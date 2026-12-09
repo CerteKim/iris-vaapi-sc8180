@@ -28,6 +28,14 @@ static bool sc_s2idle_test;
 module_param(sc_s2idle_test, bool, 0444);
 MODULE_PARM_DESC(sc_s2idle_test, "Allow one system s2idle attempt with the booted VPU idle");
 
+static unsigned int sc_test_vpx;
+module_param(sc_test_vpx, uint, 0444);
+MODULE_PARM_DESC(sc_test_vpx, "Experimental V4L2 decode: 0=disabled, 8=VP8, 9=VP9");
+
+static bool sc_test_10bit = true;
+module_param(sc_test_10bit, bool, 0444);
+MODULE_PARM_DESC(sc_test_10bit, "Book S linear P010 CAPTURE (default on; 0 disables it)");
+
 static const u8 fw_hash[SHA256_DIGEST_SIZE] = {
     0xe6, 0xed, 0xa8, 0xbb, 0xdc, 0x50, 0x5d, 0x05, 0xa3, 0x32, 0x97, 0x64, 0x36, 0x57, 0xcc, 0x5a,
     0x8e, 0xc2, 0x22, 0xcd, 0x33, 0x32, 0xbe, 0xe0, 0x14, 0xc2, 0x78, 0x76, 0x5c, 0xe7, 0xfe, 0x9a,
@@ -157,10 +165,12 @@ static ssize_t preflight_show(struct device *dev, struct device_attribute *attr,
 	struct sc8180x_preflight *sc = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf,
-			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=0x60 reqbufs_recycle=%u codecs=h264,hevc bit_depth=8 max_width=%u max_height=%u\n",
+			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=0x60 reqbufs_recycle=%u codecs=h264,hevc%s bit_depth=8 max_width=%u max_height=%u\n",
 			  sc_bringup == 115 ? "decode" : "querycap-only",
 			  iris_sc_boot_ready(iris_sc_boot_core(sc->boot)),
-			  sc_bringup == 115, SC_NEXT_MAX_WIDTH, SC_NEXT_MAX_HEIGHT);
+			  sc_bringup == 115,
+			  sc_test_vpx == 8 ? ",vp8" : sc_test_vpx == 9 ? ",vp9" : "",
+			  SC_NEXT_MAX_WIDTH, SC_NEXT_MAX_HEIGHT);
 }
 static ssize_t format_state_show(struct device *dev, struct device_attribute *attr,char *buf)
 {
@@ -249,12 +259,19 @@ int iris_sc8180x_probe(struct platform_device *pdev)
 	int ret;
 	if (sc_bringup != 0 && (sc_bringup != 115))
 		return -EINVAL;
+	if (sc_test_vpx && (sc_bringup != 115 ||
+	    (sc_test_vpx != 8 && sc_test_vpx != 9)))
+		return -EINVAL;
+	if (sc_test_10bit && sc_bringup != 115)
+		return -EINVAL;
 	boot = iris_sc_boot_alloc(dev);
 	if (!boot)
 		return -ENOMEM;
 	core = iris_sc_boot_core(boot);
 	if (sc_bringup == 115) {
 		core->sc8180x_host_buffers = true;
+		core->sc8180x_test_vpx = sc_test_vpx;
+		core->sc8180x_test_10bit = sc_test_10bit;
         core->sc8180x_flexible = true;
         core->sc8180x_reorder = true;
         core->sc8180x_present = true;

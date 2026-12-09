@@ -90,6 +90,8 @@ vpu_decode_create(const struct vpu_platform *platform)
 		}
 		ctx->platform_quirks = vpu_platform_quirks(platform);
         if(vpu_sc8180x_reorder())ctx->platform_quirks &= ~VPU_PLATFORM_QUIRK_HEVC_CAPTURE_FIFO;
+		if (vpu_sc8180x_present())
+			ctx->platform_quirks &= ~VPU_PLATFORM_QUIRK_VP9_RELEASE_AU;
 
 		pthread_mutexattr_init(&attr);
 		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
@@ -166,6 +168,10 @@ vpu_decode_destroy(struct vpu_decode_ctx *ctx)
 		double copy_sec = ctx->stats_copy_ns / 1e9;
 		double vk_copy_sec = ctx->stats_vk_copy_ns / 1e9;
 
+		fprintf(stderr,
+			"[vpu-timing] present-begin=%.3fs ready-poll=%.3fs ready-wait=%llu/%.3fs\n",
+			ctx->stats_present_begin_ns / 1e9, ctx->stats_ready_poll_ns / 1e9,
+			(unsigned long long)ctx->stats_ready_waits, ctx->stats_ready_wait_ns / 1e9);
 		fprintf(stderr,
 			"[vpu-stats] capture=%llu copied=%llu vk-copy=%llu fallback=%llu direct=%llu copy=%.3fs %.1fGiB/s vk-copy=%.3fs %.1fGiB/s sync=%.3fs rewrite=%llu/%.1fMiB %.3fs end=%llu %.3fs h264-wait=%llu/%.3fs async=%llu\n",
 			(unsigned long long)ctx->stats_capture_frames,
@@ -717,7 +723,11 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
                     qt->owner = ctx;
                     if(vpu_sc8180x_reorder())pthread_mutex_unlock(&ctx->surfs->owner_mutex);
 					if (vpu_sc8180x_present()) {
+      uint64_t begin = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
+
       ret=surface_begin_present_write(ctx->session,qt);
+      if(ctx->stats_enabled)
+       ctx->stats_present_begin_ns += vpu_monotonic_ns() - begin;
       if(ret)return ret;
      } else if (ctx->direct_capture ||
 					    (ctx->vk_copy && !ctx->vk_copy_failed))
@@ -921,10 +931,15 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
 			DBG("[end] waiting exported target=%u codec=0x%x\n",
 			    ctx->current_target, ctx->codec);
 			ret = wait_surface_ready(ctx, ctx->current_target, 100);
-			if (ctx->stats_enabled &&
-			    ctx->codec == VPU_CODEC_H264) {
-				ctx->stats_h264_wait_ns += vpu_monotonic_ns() - wait_start;
-				ctx->stats_h264_waits++;
+			if (ctx->stats_enabled) {
+				uint64_t elapsed = vpu_monotonic_ns() - wait_start;
+
+				ctx->stats_ready_wait_ns += elapsed;
+				ctx->stats_ready_waits++;
+				if (ctx->codec == VPU_CODEC_H264) {
+					ctx->stats_h264_wait_ns += elapsed;
+					ctx->stats_h264_waits++;
+				}
 			}
 			if (ret) {
 				DBG("[end] target=%u readiness wait failed: %d\n",

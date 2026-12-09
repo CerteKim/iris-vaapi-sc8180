@@ -139,6 +139,8 @@ unsigned int vpu_profile_fourcc(VAProfile profile);
 unsigned int vpu_profile_rt_format(VAProfile profile);
 int vpu_profile_known(VAProfile profile);
 enum vpu_codec_id vpu_profile_codec(VAProfile profile);
+void vpu_profile_max_dimensions(VAProfile profile, unsigned int *width,
+			       unsigned int *height);
 int vpu_profile_supported(struct vpu_drv_data *dd, VAProfile profile);
 
 /* ---- Buffer table (vaapi_buffer.c) ---- */

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 #include "codec/codec_internal.h"
+#include "sc8180x_bringup.h"
 
 struct vp9_codec {
 	uint8_t *frame_data;
 	size_t frame_length;
 	size_t frame_capacity;
+	bool materialized;
 };
 
 static int vp9_supports_profile(VAProfile profile)
@@ -47,12 +50,15 @@ static void vp9_reset_session(void *private)
 
 static void vp9_begin_picture(void *private)
 {
-	((struct vp9_codec *)private)->frame_length = 0;
+	struct vp9_codec *codec = private;
+
+	codec->frame_length = 0;
+	codec->materialized = false;
 }
 
 static void vp9_finish_picture(void *private)
 {
-	((struct vp9_codec *)private)->frame_length = 0;
+	vp9_begin_picture(private);
 }
 
 static int vp9_render(void *private, VABufferType type, const void *data,
@@ -64,6 +70,8 @@ static int vp9_render(void *private, VABufferType type, const void *data,
 	 * carried in the uncompressed frame header. */
 	if (type != VASliceDataBufferType)
 		return 0;
+	if (codec->materialized)
+		return -EINVAL;
 	return vpu_codec_append(&codec->frame_data, &codec->frame_length,
 		&codec->frame_capacity, data, size, 0);
 }
@@ -86,13 +94,71 @@ static int vp9_random_access(const struct vp9_codec *codec)
 	return ((byte >> (profile == 3 ? 1 : 2)) & 1) == 0;
 }
 
+/* Materialize a hidden Profile 0 VA target through a normal VP9 superframe.
+ * The second subframe displays a slot just refreshed by the first. The
+ * resulting CAPTURE frame therefore belongs to the caller's hidden target.
+ */
+static int vp9_materialize_hidden(struct vp9_codec *codec)
+{
+	const uint8_t *data = codec->frame_data;
+	const size_t length = codec->frame_length;
+	uint8_t suffix[11] = {0};
+	unsigned int offset, refresh, slot, magnitude, i;
+	int ret;
+
+	if (codec->materialized || (data[0] & 0xfa) != 0x80)
+		return 0;
+	if (length > UINT32_MAX)
+		return -E2BIG;
+
+	refresh = 0xff;
+	if (data[0] & 4) {
+		if (length < 3)
+			return -EINVAL;
+		/* After the first byte: intra_only, optional reset_frame_context,
+		 * optional sync code for intra-only Profile 0, then refresh flags. */
+		offset = 1 + ((data[0] & 1) ? 0 : 2);
+		if (data[1] & 0x80)
+			offset += 24;
+		if (length < 3 + offset / 8)
+			return -EINVAL;
+		refresh = ((data[1 + offset / 8] << 8 |
+			    data[2 + offset / 8]) >> (8 - offset % 8)) & 0xff;
+	}
+	if (!refresh)
+		return -ENOTSUP;
+	for (slot = 0; !(refresh & (1u << slot)); ++slot)
+		;
+	for (magnitude = 1;
+	     magnitude < 4 && (length >> (8 * magnitude)); ++magnitude)
+		;
+	suffix[0] = 0x88 | slot;
+	suffix[1] = 0xc1 | ((magnitude - 1) << 3);
+	for (i = 0; i < magnitude; ++i)
+		suffix[2 + i] = (length >> (8 * i)) & 0xff;
+	suffix[2 + magnitude] = 1;
+	suffix[2 + 2 * magnitude] = suffix[1];
+
+	ret = vpu_codec_append(&codec->frame_data, &codec->frame_length,
+			       &codec->frame_capacity, suffix, 3 + 2 * magnitude, 0);
+	if (!ret)
+		codec->materialized = true;
+	return ret;
+}
+
 static int vp9_build_access_unit(void *private,
 				 struct vpu_codec_access_unit *unit)
 {
 	struct vp9_codec *codec = private;
+	int ret;
 
 	if (!codec->frame_length)
 		return -EINVAL;
+	if (vpu_sc8180x_present()) {
+		ret = vp9_materialize_hidden(codec);
+		if (ret)
+			return ret;
+	}
 	unit->data = codec->frame_data;
 	unit->size = codec->frame_length;
 	unit->random_access = vp9_random_access(codec);

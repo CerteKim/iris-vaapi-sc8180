@@ -36,6 +36,7 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 	struct vpu_surfaces *t;
 	struct vpu_decode_ctx *eng;
 	struct vpu_config *cfg;
+	unsigned int max_width, max_height;
 
 	if (vpu_sc8180x_bringup() && !vpu_sc8180x_geometry(picture_width,picture_height))
 		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
@@ -45,6 +46,12 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 	cfg = vpu_find_config(dd, config_id);
 	if (!cfg)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
+	if (vpu_sc8180x_bringup()) {
+		vpu_profile_max_dimensions(cfg->profile, &max_width, &max_height);
+		if ((unsigned int)picture_width > max_width ||
+		    (unsigned int)picture_height > max_height)
+			return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+	}
 	t = vpu_ensure_surfs(dd);
 	if (!t)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;

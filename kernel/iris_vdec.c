@@ -214,10 +214,33 @@ static const struct iris_fmt iris_vdec_formats[] = {
 		.pixfmt = V4L2_PIX_FMT_VP9,
 		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
 	},
+	[IRIS_FMT_VP8] = {
+		.pixfmt = V4L2_PIX_FMT_VP8,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+	},
 };
+
+static u32 iris_sc_codec(struct iris_inst *inst, u32 pixfmt)
+{
+	switch (pixfmt) {
+	case V4L2_PIX_FMT_H264:
+		return SC_NEXT_H264;
+	case V4L2_PIX_FMT_HEVC:
+		return SC_NEXT_HEVC;
+	case V4L2_PIX_FMT_VP8:
+		return inst->core->sc8180x_test_vpx == 8 ? SC_NEXT_VP8 : 0;
+	case V4L2_PIX_FMT_VP9:
+		return inst->core->sc8180x_test_vpx == 9 ? SC_NEXT_VP9 : 0;
+	default:
+		return 0;
+	}
+}
 
 static bool iris_vdec_p010_supported(struct iris_inst *inst)
 {
+	if (inst->core->sc8180x_host_buffers)
+		return inst->core->sc8180x_test_10bit;
+
 	/*
 	 * P010 is wired through the HFI Gen1 raw-format contract below.  HFI
 	 * Gen2 still advertises an 8-bit-only BIT_DEPTH capability.
@@ -265,17 +288,26 @@ find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
 
 int iris_vdec_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f)
 {
+ const struct iris_fmt *fmt;
  if (inst->core->sc8180x_flexible && f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-  if(f->index)return -EINVAL;
-  f->pixelformat=V4L2_PIX_FMT_NV12;f->flags=0;return 0;
+  if (f->index == 0)
+   f->pixelformat = V4L2_PIX_FMT_NV12;
+  else if (f->index == 1 && iris_vdec_p010_supported(inst))
+   f->pixelformat = V4L2_PIX_FMT_P010;
+  else
+   return -EINVAL;
+  f->flags=0;return 0;
  }
  if (inst->core->sc8180x_flexible && f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-  if(f->index>1)return -EINVAL;
-  f->pixelformat=f->index?V4L2_PIX_FMT_HEVC:V4L2_PIX_FMT_H264;
+  if (f->index < 2)
+   f->pixelformat = iris_vdec_formats[f->index].pixfmt;
+  else if (f->index == 2 && inst->core->sc8180x_test_vpx)
+   f->pixelformat = inst->core->sc8180x_test_vpx == 8 ? V4L2_PIX_FMT_VP8 : V4L2_PIX_FMT_VP9;
+  else
+   return -EINVAL;
   f->flags=V4L2_FMT_FLAG_COMPRESSED|V4L2_FMT_FLAG_DYN_RESOLUTION;return 0;
  }
 
-	const struct iris_fmt *fmt;
 	if (inst->core->sc8180x_host_buffers && f->index)
 		return -EINVAL;
 
@@ -316,11 +348,29 @@ int iris_vdec_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		pixmp->width = 1280;
 		pixmp->height = 720;
 	}
-	if (inst->core->sc8180x_host_buffers &&
-	    ((pixmp->width|pixmp->height)&1 || pixmp->width > SC_NEXT_MAX_WIDTH || pixmp->height > SC_NEXT_MAX_HEIGHT ||
-	     (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && pixmp->pixelformat != V4L2_PIX_FMT_H264 && pixmp->pixelformat != V4L2_PIX_FMT_HEVC) ||
-	     (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && pixmp->pixelformat != V4L2_PIX_FMT_NV12)))
-		return -EINVAL;
+	if (inst->core->sc8180x_host_buffers) {
+		struct sc_decode_format layout;
+		u32 depth;
+
+		if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+			depth = inst->sc_format.bit_depth;
+			if (sc_format_init_depth(&layout, pixmp->width, pixmp->height,
+						 iris_sc_codec(inst, pixmp->pixelformat),
+						 depth))
+				return -EINVAL;
+		} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+			depth = pixmp->pixelformat == V4L2_PIX_FMT_P010 ? 10 : 8;
+			if ((pixmp->pixelformat != V4L2_PIX_FMT_NV12 &&
+			     (depth != 10 || !iris_vdec_p010_supported(inst))) ||
+			    ((pixmp->width | pixmp->height) & 1) ||
+			    pixmp->width > SC_NEXT_MAX_WIDTH ||
+			    pixmp->height > ALIGN(SC_NEXT_MAX_HEIGHT, 32) ||
+			    sc_format_init_depth(&layout, inst->sc_format.width,
+						 inst->sc_format.height,
+						 inst->sc_format.codec, depth))
+				return -EINVAL;
+		}
+	}
 
 	memset(pixmp->reserved, 0, sizeof(pixmp->reserved));
 	fmt = find_format(inst, pixmp->pixelformat, f->type);
@@ -400,8 +450,10 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 		fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
 		inst->codec = fmt->fmt.pix_mp.pixelformat;
-        if (sc_format_init(&inst->sc_format,f->fmt.pix_mp.width,f->fmt.pix_mp.height,
-            inst->codec == V4L2_PIX_FMT_HEVC ? SC_NEXT_HEVC : SC_NEXT_H264)) return -EINVAL;
+		if (inst->core->sc8180x_host_buffers)
+			sc_format_init_depth(&inst->sc_format, f->fmt.pix_mp.width,
+					     f->fmt.pix_mp.height, iris_sc_codec(inst, inst->codec),
+					     inst->sc_format.bit_depth);
 		codec_align = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
 		fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, codec_align);
 		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
@@ -438,6 +490,15 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		inst->crop.height = f->fmt.pix_mp.height;
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+		if (inst->core->sc8180x_host_buffers) {
+			struct sc_decode_format *layout = &inst->sc_format;
+			u32 depth = f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? 10 : 8;
+
+			if (inst->hfi_session_opened && depth != layout->bit_depth)
+				return -EBUSY;
+			sc_format_init_depth(layout, layout->width, layout->height,
+					     layout->codec, depth);
+		}
 		fmt = inst->fmt_dst;
 		fmt->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 		if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 &&
@@ -467,7 +528,7 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
  if (inst->core->sc8180x_flexible) {
   struct sc_decode_format *layout=&inst->sc_format;
   struct v4l2_pix_format_mplane *capture=&inst->fmt_dst->fmt.pix_mp;
-  capture->width=layout->stride;capture->height=layout->scanlines;
+  capture->width=layout->stride/sc_format_sample_bytes(layout);capture->height=layout->scanlines;
   capture->plane_fmt[0].bytesperline=layout->stride;capture->plane_fmt[0].sizeimage=layout->capture_size;
   inst->buffers[BUF_OUTPUT].size=layout->capture_size;
   inst->fmt_src->fmt.pix_mp.plane_fmt[0].sizeimage=SC_NEXT_INPUT_BYTES;
@@ -483,6 +544,8 @@ int iris_vdec_validate_format(struct iris_inst *inst, u32 pixelformat)
 {
 	const struct iris_fmt *fmt = NULL;
 
+	if (inst->core->sc8180x_host_buffers)
+		return pixelformat == V4L2_PIX_FMT_NV12 || iris_sc_codec(inst, pixelformat) ? 0 : -EINVAL;
 	if (pixelformat != V4L2_PIX_FMT_NV12 &&
 	    (pixelformat != V4L2_PIX_FMT_P010 ||
 	     !iris_vdec_p010_supported(inst))) {

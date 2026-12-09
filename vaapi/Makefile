@@ -147,7 +147,7 @@ $(HEVC_CODEC_OBJ): src/codec/hevc/hevc_codec.c src/codec/codec.h src/codec/codec
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/codec/hevc/hevc_codec.c
 
-$(VP9_CODEC_OBJ): src/codec/vp9/vp9_codec.c src/codec/codec.h src/codec/codec_internal.h
+$(VP9_CODEC_OBJ): src/codec/vp9/vp9_codec.c src/codec/codec.h src/codec/codec_internal.h src/sc8180x_bringup.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/codec/vp9/vp9_codec.c
 

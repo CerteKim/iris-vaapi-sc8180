@@ -390,10 +390,16 @@ static int hevc_build_access_unit(void *private,
 
 
  if (vpu_sc8180x_bringup()) {
-  if (!vpu_sc8180x_flexible() || codec->profile != VAProfileHEVCMain || codec->picture.pic_width_in_luma_samples>codec->width || codec->picture.pic_height_in_luma_samples>codec->height || codec->width-codec->picture.pic_width_in_luma_samples>=32 || codec->height-codec->picture.pic_height_in_luma_samples>=32 || !vpu_sc8180x_geometry(codec->picture.pic_width_in_luma_samples,codec->picture.pic_height_in_luma_samples) ||
-      codec->picture.bit_depth_luma_minus8 || codec->picture.bit_depth_chroma_minus8 ||
+  int main10 = codec->profile == VAProfileHEVCMain10;
+  int depth_ok = main10 ? codec->picture.bit_depth_luma_minus8 == 2 &&
+      codec->picture.bit_depth_chroma_minus8 == 2 :
+      !codec->picture.bit_depth_luma_minus8 && !codec->picture.bit_depth_chroma_minus8;
+  unsigned int dpb_limit = main10 ? 15 : 4;
+
+  if (!vpu_sc8180x_flexible() || (codec->profile != VAProfileHEVCMain && !main10) || codec->picture.pic_width_in_luma_samples>codec->width || codec->picture.pic_height_in_luma_samples>codec->height || codec->width-codec->picture.pic_width_in_luma_samples>=32 || codec->height-codec->picture.pic_height_in_luma_samples>=32 || !vpu_sc8180x_geometry(codec->picture.pic_width_in_luma_samples,codec->picture.pic_height_in_luma_samples) ||
+      !depth_ok ||
       codec->picture.pic_fields.bits.chroma_format_idc != 1 ||
-      codec->picture.sps_max_dec_pic_buffering_minus1 > 3 ||
+      codec->picture.sps_max_dec_pic_buffering_minus1 > dpb_limit ||
       !codec->slice_count || codec->slice_count > HEVC_MAX_SLICES ||
       (!vpu_sc8180x_present() && codec->slice_count != 1)) {
    if(getenv("VPU_VAAPI_DEBUG"))fprintf(stderr,"[hevc-sc] rejected profile=%d context=%ux%u coded=%ux%u depth=%u/%u chroma=%u reorder=%u bipred=%u dpb=%u slices=%u\n",codec->profile,codec->width,codec->height,codec->picture.pic_width_in_luma_samples,codec->picture.pic_height_in_luma_samples,codec->picture.bit_depth_luma_minus8,codec->picture.bit_depth_chroma_minus8,codec->picture.pic_fields.bits.chroma_format_idc,codec->picture.pic_fields.bits.NoPicReorderingFlag,codec->picture.pic_fields.bits.NoBiPredFlag,codec->picture.sps_max_dec_pic_buffering_minus1,codec->slice_count);

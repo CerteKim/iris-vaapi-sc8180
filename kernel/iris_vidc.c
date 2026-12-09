@@ -11,6 +11,7 @@
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-vmalloc.h>
 
 #include "iris_common.h"
 #include "iris_vidc.h"
@@ -183,6 +184,12 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->ops = inst->core->iris_vb2_ops;
 	dst_vq->mem_ops = &vb2_dma_contig_memops;
+	/* The Book S async worker copies from the firmware DMA pool with
+	 * the CPU. CAPTURE can use cached host pages shared with userspace.
+	 */
+	if (IS_REACHABLE(CONFIG_VIDEOBUF2_VMALLOC) &&
+	    inst->core->sc8180x_host_buffers && inst->core->sc8180x_reorder)
+		dst_vq->mem_ops = &vb2_vmalloc_memops;
 	dst_vq->drv_priv = inst;
 	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
 	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;
@@ -534,6 +541,15 @@ static int iris_enum_framesizes(struct file *filp, void *fh,
 	fsize->stepwise.max_height = caps->max_frame_height;
 	fsize->stepwise.step_height = STEP_HEIGHT;
 
+	if (inst->core->sc8180x_host_buffers) {
+		fsize->stepwise.step_width = 2;
+		fsize->stepwise.step_height = 2;
+		if (fsize->pixel_format == V4L2_PIX_FMT_VP8 ||
+		    fsize->pixel_format == V4L2_PIX_FMT_VP9) {
+			fsize->stepwise.max_width = SC_VPX_MAX_WIDTH;
+			fsize->stepwise.max_height = SC_VPX_MAX_HEIGHT;
+		}
+	}
 	return ret;
 }
 
@@ -931,6 +947,7 @@ static const struct v4l2_ioctl_ops iris_host_streaming_ioctl_ops = {
 	.vidioc_querycap = iris_querycap,
 	.vidioc_enum_fmt_vid_cap = iris_enum_fmt,
 	.vidioc_enum_fmt_vid_out = iris_enum_fmt,
+	.vidioc_enum_framesizes = iris_enum_framesizes,
 	.vidioc_try_fmt_vid_cap_mplane = iris_try_fmt_vid_mplane,
 	.vidioc_try_fmt_vid_out_mplane = iris_try_fmt_vid_mplane,
 	.vidioc_s_fmt_vid_cap_mplane = iris_s_fmt_vid_mplane,

@@ -508,7 +508,8 @@ int v4l2_dec_open_fd(struct v4l2_dec *d, int fd, bool recycle,
 	 * decoder has emitted that frame in display order.  Decode-order output
 	 * makes reference frames available early enough for the driver's stable
 	 * exported backing store to be populated before presentation. */
-	if (vpu_sc8180x_present()) {
+	if (vpu_sc8180x_present() &&
+	    (pixelformat == V4L2_PIX_FMT_H264 || pixelformat == V4L2_PIX_FMT_HEVC)) {
 		ret = v4l2_dec_enable_decode_order(d);
 		if (ret) goto error;
 	} else if (!vpu_sc8180x_bringup())

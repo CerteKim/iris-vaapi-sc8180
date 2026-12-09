@@ -144,23 +144,25 @@ vpu_vaQuerySurfaceAttributes(VADriverContextP dpy, VAConfigID config,
 {
 	struct vpu_drv_data *dd = dpy ? dpy->pDriverData : NULL;
 	struct vpu_config *cfg;
+	unsigned int max_width, max_height;
+	enum { PIXEL_FORMAT, MIN_WIDTH, MAX_WIDTH, MIN_HEIGHT, MAX_HEIGHT };
 	VASurfaceAttrib attrs[] = {
-		{ .type = VASurfaceAttribPixelFormat,
+		[PIXEL_FORMAT] = { .type = VASurfaceAttribPixelFormat,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
 		  .value.type = VAGenericValueTypeInteger,
 		  .value.value.i = VA_FOURCC_NV12 },
-		{ .type = VASurfaceAttribMinWidth,
+		[MIN_WIDTH] = { .type = VASurfaceAttribMinWidth,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_flexible()?128:16 },
-		{ .type = VASurfaceAttribMaxWidth,
+		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_flexible()?96:16 },
+		[MAX_WIDTH] = { .type = VASurfaceAttribMaxWidth,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_bringup() ? (vpu_sc8180x_flexible()?1920:1280) : 4096 },
-		{ .type = VASurfaceAttribMinHeight,
+		  .value.type = VAGenericValueTypeInteger },
+		[MIN_HEIGHT] = { .type = VASurfaceAttribMinHeight,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_flexible()?128:16 },
-		{ .type = VASurfaceAttribMaxHeight,
+		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_flexible()?96:16 },
+		[MAX_HEIGHT] = { .type = VASurfaceAttribMaxHeight,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
-		  .value.type = VAGenericValueTypeInteger, .value.value.i = vpu_sc8180x_bringup() ? (vpu_sc8180x_flexible()?1088:720) : 4096 },
+		  .value.type = VAGenericValueTypeInteger },
 	};
 	unsigned int want = ARRAY_SIZE(attrs);
 
@@ -171,7 +173,10 @@ vpu_vaQuerySurfaceAttributes(VADriverContextP dpy, VAConfigID config,
 	cfg = vpu_find_config(dd, config);
 	if (!cfg)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
-	attrs[0].value.value.i = vpu_profile_fourcc(cfg->profile);
+	vpu_profile_max_dimensions(cfg->profile, &max_width, &max_height);
+	attrs[PIXEL_FORMAT].value.value.i = vpu_profile_fourcc(cfg->profile);
+	attrs[MAX_WIDTH].value.value.i = max_width;
+	attrs[MAX_HEIGHT].value.value.i = max_height;
 	if (attrib_list) {
 		if (*num_attribs < want) {
 			*num_attribs = want;

@@ -161,6 +161,10 @@ struct vpu_decode_ctx {
 	uint64_t stats_rewrites;
 	uint64_t stats_end_ns;
 	uint64_t stats_ends;
+	uint64_t stats_present_begin_ns;
+	uint64_t stats_ready_poll_ns;
+	uint64_t stats_ready_wait_ns;
+	uint64_t stats_ready_waits;
 	uint64_t stats_h264_wait_ns;
 	uint64_t stats_h264_waits;
 	uint64_t stats_h264_async;

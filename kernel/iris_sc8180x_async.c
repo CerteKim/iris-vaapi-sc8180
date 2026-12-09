@@ -20,7 +20,8 @@ static void sc_async_source(struct iris_inst *inst)
  mutex_lock(&inst->lock);
  if(!inst->sc_source_seen) {
   inst->fmt_src->fmt.pix_mp.width=f->width;inst->fmt_src->fmt.pix_mp.height=f->height;
-  inst->fmt_dst->fmt.pix_mp.width=f->stride;inst->fmt_dst->fmt.pix_mp.height=f->scanlines;
+  inst->fmt_dst->fmt.pix_mp.width=f->stride/sc_format_sample_bytes(f);
+  inst->fmt_dst->fmt.pix_mp.height=f->scanlines;
   inst->fmt_dst->fmt.pix_mp.plane_fmt[0].bytesperline=f->stride;
   inst->fmt_dst->fmt.pix_mp.plane_fmt[0].sizeimage=f->capture_size;
   inst->crop.width=f->width;inst->crop.height=f->height;

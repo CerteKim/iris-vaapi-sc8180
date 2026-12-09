@@ -2,7 +2,7 @@
 /* Bounded720p H264 test protocol and visible NV12 layout; no generic decoder ABI. */
 #ifndef IRIS_SC8180X_FRAME_H
 #define IRIS_SC8180X_FRAME_H
-#include "iris_sc8180x_pool.h"
+#include "iris_sc8180x_format.h"
 #include "h264-720p-motion.h"
 #include "h264-720p-ip.h"
 #define SC_FRAME_MODE(c) ((c)->sc8180x_ip_stream ? 2u : (c)->sc8180x_motion)
@@ -10,8 +10,6 @@
 #define SC_FRAME_INPUT_SIZE 4194304u
 /* Stage89 changes only the EOS allocation length, never coded input length. */
 #define SC_FRAME_EOS_ALLOC(c) ((c)->sc8180x_zero_alloc_eos ? 0u : SC_FRAME_INPUT_SIZE)
-/* Exact legacy Iris1 synthetic EOS marker; no payload or allocation at it. */
-#define SC_FRAME_EOS_DUMMY_ADDR 0xdeadb000u
 #define SC_FRAME_EOS_ADDR(c, mapped) ((c)->sc8180x_iris1_eos ? SC_FRAME_EOS_DUMMY_ADDR : (mapped))
 #define SC_FRAME_CODED_SIZE 40975u
 #define SC_FRAME_CAPTURE_SIZE 1413120u
