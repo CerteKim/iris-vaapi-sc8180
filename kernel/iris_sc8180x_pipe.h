@@ -34,6 +34,14 @@ static inline struct sc_pipe_entry *sc_pipe_find(struct sc_pipe *p, unsigned int
  for(i=0;i<SC_PIPE_CREDITS;i++)if(p->entry[i].token==token)return &p->entry[i];
  return 0;
 }
+/* Reserve one writable slot for terminal EOS. A regular input may wait
+ * for a FILL buffer before returning EBD. */
+static inline int sc_pipe_output2_has_room(const struct sc_pipe *pipe,
+					  unsigned int returned, unsigned int slots)
+{
+ return slots > 1 && pipe->submitted >= returned &&
+        pipe->submitted - returned < slots - 1;
+}
 static inline int sc_pipe_reserve(struct sc_pipe *p,unsigned long long stamp,unsigned int *token)
 {
  unsigned int i;
@@ -64,6 +72,21 @@ static inline int sc_pipe_hidden_subframe(struct sc_pipe *p, unsigned int token)
  if (!e || e->ready || e->delivered || e->hidden_subframes == 7)
   return -EPROTO;
  e->hidden_subframes++;
+ return 0;
+}
+static inline int sc_pipe_drop_frame(struct sc_pipe *p, unsigned int token)
+{
+ struct sc_pipe_entry *e = sc_pipe_find(p, token);
+
+ if (!e || e->ready || e->delivered)
+  return -EPROTO;
+ e->delivered = 1;
+ p->received++;
+ p->delivered++;
+ if (e->ack) {
+  e->token = 0;
+  p->active--;
+ }
  return 0;
 }
 static inline int sc_pipe_output(struct sc_pipe *p,unsigned int token,unsigned int slot,unsigned int kind)

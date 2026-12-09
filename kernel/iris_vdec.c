@@ -228,9 +228,9 @@ static u32 iris_sc_codec(struct iris_inst *inst, u32 pixfmt)
 	case V4L2_PIX_FMT_HEVC:
 		return SC_NEXT_HEVC;
 	case V4L2_PIX_FMT_VP8:
-		return inst->core->sc8180x_test_vpx == 8 ? SC_NEXT_VP8 : 0;
+		return iris_sc8180x_has_vp8(inst->core) ? SC_NEXT_VP8 : 0;
 	case V4L2_PIX_FMT_VP9:
-		return inst->core->sc8180x_test_vpx == 9 ? SC_NEXT_VP9 : 0;
+		return iris_sc8180x_has_vp9(inst->core) ? SC_NEXT_VP9 : 0;
 	default:
 		return 0;
 	}
@@ -301,8 +301,11 @@ int iris_vdec_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f)
  if (inst->core->sc8180x_flexible && f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
   if (f->index < 2)
    f->pixelformat = iris_vdec_formats[f->index].pixfmt;
-  else if (f->index == 2 && inst->core->sc8180x_test_vpx)
-   f->pixelformat = inst->core->sc8180x_test_vpx == 8 ? V4L2_PIX_FMT_VP8 : V4L2_PIX_FMT_VP9;
+  else if (f->index == 2 && iris_sc8180x_has_vp9(inst->core))
+   f->pixelformat = V4L2_PIX_FMT_VP9;
+  else if ((f->index == 2 && !iris_sc8180x_has_vp9(inst->core) && iris_sc8180x_has_vp8(inst->core)) ||
+           (f->index == 3 && iris_sc8180x_has_vp9(inst->core) && iris_sc8180x_has_vp8(inst->core)))
+   f->pixelformat = V4L2_PIX_FMT_VP8;
   else
    return -EINVAL;
   f->flags=V4L2_FMT_FLAG_COMPRESSED|V4L2_FMT_FLAG_DYN_RESOLUTION;return 0;

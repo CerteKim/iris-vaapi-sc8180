@@ -50,6 +50,12 @@ static long iris_vidioc_default(struct file *file, void *fh, bool valid_prio,
 	struct iris_inst *inst = iris_get_inst(file, fh);
 	int ret;
 
+	if (cmd == VIDIOC_IRIS_SC_IMPORT_OUTPUT2 && inst->core->sc8180x_host_buffers)
+		return valid_prio ? iris_sc_import_output2(inst, arg) : -EBUSY;
+	if (cmd == VIDIOC_IRIS_SC_OUTPUT2_HANDOFF && inst->core->sc8180x_host_buffers)
+		return valid_prio ? iris_sc_output2_handoff(inst, arg) : -EBUSY;
+	if (cmd == VIDIOC_IRIS_SC_OUTPUT2_EXPORT && inst->core->sc8180x_host_buffers)
+		return valid_prio ? iris_sc_output2_export_fd(inst, arg) : -EBUSY;
 	if (cmd != VIDIOC_IRIS_SURFACE_FENCE || inst->domain != DECODER)
 		return -ENOTTY;
 	if (!valid_prio)
@@ -411,6 +417,7 @@ int iris_close(struct file *filp)
 		mutex_unlock(&inst->lock);
 		iris_remove_session(inst);
 		iris_sc_v4l2_session_detach(inst);
+		iris_sc_import_put(inst);
 	}
 
 	mutex_lock(&inst->lock);

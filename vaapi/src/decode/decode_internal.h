@@ -12,6 +12,7 @@
 #include "codec/types.h"
 #include "platform/platform.h"
 #include "vk_copy.h"
+#include "gles_copy.h"
 
 /* Chrome runs one VaapiVideoDecoder per video; every decoder owns a frame
  * pool of up to ~32 surfaces and pools coexist across tabs/resolution
@@ -49,6 +50,7 @@ struct vpu_surface {
 	int initialized;	/* backing has decoded or neutral-black pixels */
 	int own_layout;		/* visible rectangle copied into surface layout */
 	int present_write_failed; /* Stage100: an uncertain generation cannot be reused */
+	int present_gpu_write;
 	int write_started;	/* DMA_BUF_SYNC write access spans async decode */
 	uint64_t fence_token;	/* pending kernel reservation fence, or zero */
 	uint64_t generation;	/* render-target reuse generation */
@@ -65,6 +67,12 @@ struct vpu_surfaces {
 	struct vpu_surface s[VPU_MAX_SURFACES];
 	int n;
 	struct vpu_vk_copy *vk_copy;
+	struct vpu_copy_pool *copy_pool;
+	int copy_pool_tried;
+	struct vpu_prewarm *prewarm;
+	int prewarm_tried;
+	uint64_t big_cpu_mask;
+	uint64_t little_cpu_mask;
 	/* Stream epoch: bumped whenever the decoder abandons a stream (seek /
 	 * context recreation).  A surface whose backing was last written in an
 	 * older epoch still holds pre-seek pixels and must not be presented.
@@ -95,6 +103,17 @@ struct vpu_decode_ctx {
 	int fatal_error;
 	struct vpu_vk_copy *vk_copy;
 	int vk_copy_failed;
+	int output2_gpu;
+	struct {
+		int pending, fd;
+		unsigned int index;
+		VASurfaceID id;
+		uint64_t generation;
+	} submitted;
+	int end_wait;
+	unsigned int gpu_submissions;
+	struct vpu_gles_copy *gles_copy;
+	unsigned int output2_vk_sources;
 	uint64_t vk_capture_generation;
 	uint64_t vk_capture_keys[VPU_MAX_SURFACES];
 	struct {
@@ -161,10 +180,6 @@ struct vpu_decode_ctx {
 	uint64_t stats_rewrites;
 	uint64_t stats_end_ns;
 	uint64_t stats_ends;
-	uint64_t stats_present_begin_ns;
-	uint64_t stats_ready_poll_ns;
-	uint64_t stats_ready_wait_ns;
-	uint64_t stats_ready_waits;
 	uint64_t stats_h264_wait_ns;
 	uint64_t stats_h264_waits;
 	uint64_t stats_h264_async;
@@ -192,7 +207,7 @@ unsigned int surface_pitch(unsigned int width, unsigned int fourcc);
 int surface_finish_write(struct vpu_platform_session *session,
 			 struct vpu_surface *s);
 int surface_begin_present_write(struct vpu_platform_session *session,
-                                struct vpu_surface *s);
+				struct vpu_surface *s, int gpu_write);
 int surface_cancel_write(struct vpu_platform_session *session, struct vpu_surface *s);
 void surface_begin_write(struct vpu_platform_session *session,
 			 struct vpu_surface *s, uint64_t token);
@@ -200,10 +215,11 @@ void surface_begin_device_write(struct vpu_platform_session *session,
 				struct vpu_surface *s, uint64_t token);
 void surfaces_mark_decoded(struct vpu_decode_ctx *ctx, struct vpu_surface *s);
 int surface_copy(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
-		 const void *src, size_t size);
+		 const void *src, size_t size, bool cpu_output2);
 struct vpu_surface *surfs_find(struct vpu_surfaces *t, VASurfaceID id);
 struct vpu_surface *find_surface(struct vpu_decode_ctx *ctx, VASurfaceID id);
 void surfs_begin_epoch(struct vpu_surfaces *t);
+void surfaces_copy_pool_destroy(struct vpu_surfaces *t);
 void surface_layout(const struct vpu_surface *s, unsigned int *pitch,
 		    unsigned int *width, unsigned int *height);
 

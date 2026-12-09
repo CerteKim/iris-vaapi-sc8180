@@ -115,6 +115,23 @@ ensure_decoder(struct vpu_decode_ctx *ctx)
 			return 0;
 		}
 	}
+	if (!ctx->output2_gpu && ctx->codec == VPU_CODEC_VP9 &&
+	    ctx->pixel_format == VPU_PIXEL_FORMAT_NV12 &&
+	    vpu_sc_output2_gpu(ctx->width, ctx->height)) {
+		if (vpu_sc_output2_gles()) {
+			ctx->gles_copy = vpu_gles_copy_take(ctx->surfs->render_fd);
+			if (!ctx->gles_copy)
+				return -ENOTSUP;
+		} else {
+			ctx->vk_copy = vpu_vk_copy_create();
+			if (!vpu_vk_copy_is_turnip(ctx->vk_copy)) {
+				vpu_vk_copy_destroy(ctx->vk_copy);
+				ctx->vk_copy = NULL;
+				return -ENOTSUP;
+			}
+		}
+		ctx->output2_gpu = 1;
+	}
 	ret = vpu_platform_session_open(ctx->session, ctx->width, ctx->height,
 			       ctx->codec, ctx->pixel_format);
 	if (ret)
@@ -257,6 +274,8 @@ wait_surface_ready(struct vpu_decode_ctx *ctx, VASurfaceID id, int deadline)
 		ret = drain_available(ctx);
 		if (ret)
 			return ret;
+		if (ctx->end_wait && ctx->submitted.pending && ctx->submitted.id == id)
+			return 0;
 		ret = finish_vk_surface(ctx, id, 1);
 		if (ret && ret != -EAGAIN)
 			return ret;
@@ -264,11 +283,7 @@ wait_surface_ready(struct vpu_decode_ctx *ctx, VASurfaceID id, int deadline)
 		if (s && s->decoded)
 			return 0;
 
-		uint64_t poll_start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
-
 		ret = vpu_platform_session_poll_capture(ctx->session, 20);
-		if (ctx->stats_enabled)
-			ctx->stats_ready_poll_ns += vpu_monotonic_ns() - poll_start;
 		if (ret < 0)
 			return ret;
 		if (!ret)

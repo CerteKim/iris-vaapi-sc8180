@@ -291,56 +291,54 @@ static int hevc_random_access(const struct hevc_codec *codec)
 	size_t offset = 0;
 
 	while (offset + 3 < codec->slice_length) {
-		int prefix = vpu_codec_has_start_code(codec->slice_data + offset,
-						 codec->slice_length - offset);
+		int prefix = 0;
+		size_t pos = vpu_codec_find_start_code(codec->slice_data,
+						       codec->slice_length,
+						       offset, &prefix);
 		unsigned int type;
 
-		if (!prefix) {
-			offset++;
-			continue;
-		}
-		offset += prefix;
+		if (!prefix)
+			break;
+		offset = pos + prefix;
 		if (offset >= codec->slice_length)
 			break;
 		type = (codec->slice_data[offset] >> 1) & 0x3f;
 		if (type >= 16 && type <= 23)
 			return 1;
-		while (offset < codec->slice_length &&
-		       !vpu_codec_has_start_code(codec->slice_data + offset,
-						 codec->slice_length - offset))
-			offset++;
 	}
 	return 0;
 }
 
-static int hevc_cache_raw_parameter_sets(struct hevc_codec *codec)
+static int hevc_cache_raw_parameter_sets(struct hevc_codec *codec,
+					 int *random_access_out)
 {
 	size_t offset = 0;
 	int found = 0;
+	int random_access = 0;
 
 	while (offset + 3 < codec->slice_length) {
-		int prefix = vpu_codec_has_start_code(codec->slice_data + offset,
-						 codec->slice_length - offset);
+		int prefix = 0;
+		size_t pos = vpu_codec_find_start_code(codec->slice_data,
+						       codec->slice_length,
+						       offset, &prefix);
 		size_t start;
 		size_t end;
 		uint8_t type;
 
-		if (!prefix) {
-			offset++;
-			continue;
-		}
-		start = offset + prefix;
-		end = start;
-		while (end < codec->slice_length &&
-		       !vpu_codec_has_start_code(codec->slice_data + end,
-						 codec->slice_length - end))
-			end++;
+		if (!prefix)
+			break;
+		start = pos + prefix;
+		end = vpu_codec_find_start_code(codec->slice_data,
+						codec->slice_length,
+						start, NULL);
 		if (end <= start + 1) {
 			offset = end;
 			continue;
 		}
 		type = (codec->slice_data[start] >> 1) & 0x3f;
-		if (type == 32 && end - start <= sizeof(codec->raw_vps)) {
+		if (type >= 16 && type <= 23)
+			random_access = 1;
+		else if (type == 32 && end - start <= sizeof(codec->raw_vps)) {
 			memcpy(codec->raw_vps, codec->slice_data + start,
 			       end - start);
 			codec->raw_vps_length = end - start;
@@ -358,6 +356,8 @@ static int hevc_cache_raw_parameter_sets(struct hevc_codec *codec)
 		}
 		offset = end;
 	}
+	if (random_access_out)
+		*random_access_out = random_access;
 	return found;
 }
 
@@ -384,6 +384,7 @@ static int hevc_build_access_unit(void *private,
 	size_t capacity;
 	size_t length = 0;
 	int raw_in_unit;
+	int random_access = 0;
 	int sps_changed = 0;
 	int bytes;
 	int ret;
@@ -452,10 +453,16 @@ static int hevc_build_access_unit(void *private,
 	if (ret)
 		return ret;
 	data = codec->access_unit;
- if(vpu_sc8180x_flexible() && hevc_cache_raw_parameter_sets(codec))return -ENOTSUP;
-
-	raw_in_unit = codec->rewritten ? 0 :
-		hevc_cache_raw_parameter_sets(codec);
+	if (vpu_sc8180x_flexible() || !codec->rewritten) {
+		raw_in_unit = hevc_cache_raw_parameter_sets(codec, &random_access);
+		if (vpu_sc8180x_flexible() && raw_in_unit)
+			return -ENOTSUP;
+		if (codec->rewritten)
+			raw_in_unit = 0;
+	} else {
+		raw_in_unit = 0;
+		random_access = hevc_random_access(codec);
+	}
 	if ((raw_in_unit & 2) && !codec->rewritten) {
 		if (codec->raw_sps_length != codec->last_raw_sps_length ||
 		    memcmp(codec->raw_sps, codec->last_raw_sps,
@@ -544,7 +551,7 @@ static int hevc_build_access_unit(void *private,
 complete:
 	unit->data = data;
 	unit->size = length;
-	unit->random_access = hevc_random_access(codec);
+	unit->random_access = random_access;
 	unit->new_sequence = sps_changed;
 	unit->picture_order_count = codec->picture.CurrPic.pic_order_cnt;
 	unit->refs_l0 = codec->refs_l0;

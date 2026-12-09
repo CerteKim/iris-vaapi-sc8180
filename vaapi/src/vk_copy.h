@@ -14,6 +14,12 @@ struct vpu_vk_job;
  * available. */
 struct vpu_vk_copy *vpu_vk_copy_create(void);
 void vpu_vk_copy_destroy(struct vpu_vk_copy *copy);
+int vpu_vk_copy_is_turnip(const struct vpu_vk_copy *copy);
+
+/* Transfer the two visible NV12 ranges for the Book S 3840x2160 layout. */
+int vpu_vk_copy_nv12_2160p(struct vpu_vk_copy *copy,
+			uint64_t src_key, int src_fd, size_t src_size,
+			uint64_t dst_key, int dst_fd, size_t dst_size);
 
 /* Copy @size bytes between DMA-BUFs and wait for the transfer to complete.
  * Imported buffer objects are cached by DMA-BUF identity, so the steady-state

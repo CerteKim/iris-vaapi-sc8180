@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "fd_pool.h"
+#include "sc8180x_bringup.h"
 #include "v4l2_decoder.h"
 
 /* The original Stage115 kernel requires two independent one-shot opens.
@@ -26,10 +27,16 @@ static pthread_once_t register_once = PTHREAD_ONCE_INIT;
 static int register_error;
 static bool forked_child;
 static bool pool_recycles;
+static bool separate_export_slot;
+static bool cpu_output2;
+static bool hevc_cpu_output2;
+static bool hevc_p010_output2;
+static bool all_cpu_output2;
+static bool export_enabled;
 static char *pool_device;
 static unsigned int output_mask, capture_mask;
 static const unsigned int output_formats[] = {
-	V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9,
+	V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9, V4L2_PIX_FMT_VP8,
 };
 static const unsigned int capture_formats[] = {
 	V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_P010,
@@ -95,7 +102,7 @@ static unsigned int format_bit(unsigned int format, const unsigned int *list,
 	return 0;
 }
 
-static bool kernel_supports_recycle(const char *device)
+static bool kernel_supports_recycle(const char *device, bool *cpu_export)
 {
 	static const char prefix[] = "/dev/video";
 	char path[128], preflight[512];
@@ -114,6 +121,12 @@ static bool kernel_supports_recycle(const char *device)
 		return false;
 	supported = fgets(preflight, sizeof(preflight), file) &&
 		    strstr(preflight, " reqbufs_recycle=1 ");
+	*cpu_export = supported && strstr(preflight, " cpu_output2=1 ") &&
+		      !getenv("VPU_TEST_BOOK_S_OUTPUT2_EXPORT") &&
+		      !getenv("VPU_TEST_BOOK_S_OUTPUT2");
+	hevc_p010_output2 = *cpu_export && strstr(preflight, " hevc_p010_output2=1 ");
+	hevc_cpu_output2 = *cpu_export && strstr(preflight, " hevc_cpu_output2=1 ");
+	all_cpu_output2 = *cpu_export && strstr(preflight, " all_cpu_output2=1 ");
 	fclose(file);
 	return supported;
 }
@@ -131,16 +144,23 @@ static int prepare_locked(const char *device, bool recycle)
 		return -EINVAL;
 	if (pool_device)
 		return strcmp(pool_device, device) || recycle != pool_recycles ? -EXDEV : 0;
-	if (recycle && !kernel_supports_recycle(device))
+	if (recycle && !kernel_supports_recycle(device, &cpu_output2))
 		return -EOPNOTSUPP;
 	path = strdup(device);
 	if (!path)
 		return -ENOMEM;
 
-	size_t count = recycle ? 1 : ARRAY_SIZE(slots);
+	separate_export_slot = recycle && (cpu_output2 || vpu_sc_output2_export());
+	size_t count = recycle && !separate_export_slot ? 1 : ARRAY_SIZE(slots);
 	for (size_t i = 0; i < count; i++) {
 		slots[i].fd = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 		if (slots[i].fd < 0) {
+			if (i == 1 && cpu_output2) {
+				cpu_output2 = false;
+				separate_export_slot = false;
+				count = 1;
+				break;
+			}
 			ret = -errno;
 			goto fail;
 		}
@@ -209,7 +229,50 @@ int iris_fd_pool_supports(const char *device, unsigned int output,
 	return supported;
 }
 
-int iris_fd_pool_take(const char *device)
+bool iris_fd_pool_cpu_output2(unsigned int output, unsigned int capture,
+			      unsigned int width, unsigned int height)
+{
+	pthread_mutex_lock(&mutex);
+	bool available = false;
+	if (pool_device && !forked_child && cpu_output2 && slots[1].fd >= 0) {
+		if (all_cpu_output2 && (width > 1920 || height > 1088)) {
+			available = (capture == V4L2_PIX_FMT_NV12 &&
+				     (output == V4L2_PIX_FMT_H264 ||
+				      output == V4L2_PIX_FMT_HEVC ||
+				      output == V4L2_PIX_FMT_VP9 ||
+				      output == V4L2_PIX_FMT_VP8)) ||
+				    (capture == V4L2_PIX_FMT_P010 &&
+				     (output == V4L2_PIX_FMT_HEVC ||
+				      output == V4L2_PIX_FMT_VP9));
+		} else if (width == 3840 && height == 2160) {
+			available = (capture == V4L2_PIX_FMT_NV12 &&
+				     (output == V4L2_PIX_FMT_VP9 ||
+				      (output == V4L2_PIX_FMT_HEVC && hevc_cpu_output2))) ||
+				    (capture == V4L2_PIX_FMT_P010 &&
+				     output == V4L2_PIX_FMT_HEVC && hevc_p010_output2);
+		}
+	}
+	pthread_mutex_unlock(&mutex);
+	return available;
+}
+
+bool iris_fd_pool_export_enabled(int fd)
+{
+	pthread_mutex_lock(&mutex);
+	bool enabled = separate_export_slot && slots[1].fd == fd && export_enabled;
+	pthread_mutex_unlock(&mutex);
+	return enabled;
+}
+
+void iris_fd_pool_mark_exported(int fd)
+{
+	pthread_mutex_lock(&mutex);
+	if (separate_export_slot && slots[1].fd == fd)
+		export_enabled = true;
+	pthread_mutex_unlock(&mutex);
+}
+
+int iris_fd_pool_take(const char *device, bool exported_output)
 {
 	int fd = -ENOSPC;
 
@@ -228,6 +291,8 @@ int iris_fd_pool_take(const char *device)
 		}
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(slots); i++) {
+		if (separate_export_slot && i != (exported_output ? 1u : 0u))
+			continue;
 		if (slots[i].fd < 0 || slots[i].leased)
 			continue;
 		slots[i].leased = true;

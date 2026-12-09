@@ -32,15 +32,37 @@ static void sc_async_source(struct iris_inst *inst)
  mutex_unlock(&inst->lock);
 }
 
+static void sc_async_finish_capture(struct iris_inst *inst, struct vb2_v4l2_buffer *buffer,
+                                    u64 stamp, u32 kind, bool last, int ret)
+{
+ struct v4l2_event eos={.type=V4L2_EVENT_EOS};
+#ifndef SC_PIPE_HOST_TEST
+   if (inst->sc_output2_handoff)
+    vb2_set_plane_payload(&buffer->vb2_buf, 0, 0);
+   else
+#endif
+    vb2_set_plane_payload(&buffer->vb2_buf,0,ret || last?0:inst->sc_format.capture_size);
+   if(!ret) {
+    buffer->vb2_buf.timestamp=last?0:stamp;
+    buffer->field=V4L2_FIELD_NONE;buffer->sequence=inst->sequence_cap++;
+    buffer->flags&=~(V4L2_BUF_FLAG_KEYFRAME|V4L2_BUF_FLAG_PFRAME|V4L2_BUF_FLAG_BFRAME|V4L2_BUF_FLAG_LAST);
+    buffer->flags|=last?V4L2_BUF_FLAG_LAST:(kind==1 || kind==8)?V4L2_BUF_FLAG_KEYFRAME:kind==4?V4L2_BUF_FLAG_BFRAME:V4L2_BUF_FLAG_PFRAME;
+    if(last){inst->sc_drain_finished=true;v4l2_event_queue_fh(&inst->fh,&eos);}
+   }
+ v4l2_m2m_buf_done(buffer, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+}
+
 static void sc_async_worker(struct work_struct *work)
 {
  struct iris_inst *inst=container_of(to_delayed_work(work),struct iris_inst,sc_async_work);
- struct sc_async_progress p;
+ struct sc_async_progress p = {};
  struct vb2_v4l2_buffer *buffer;
- struct v4l2_event eos={.type=V4L2_EVENT_EOS};
  u64 stamp=0;u32 kind=0;bool last,source,stop;int ret=0;
  void *data;u32 bytes;
  for(;;) {
+  struct vb2_v4l2_buffer *paired = NULL;
+  struct sc_async_capture previous = {};
+
   iris_sc_async_progress(inst,&p);
   mutex_lock(&inst->lock);
   if(inst->sc_drain_canceled){mutex_unlock(&inst->lock);return;}
@@ -50,9 +72,14 @@ static void sc_async_worker(struct work_struct *work)
      (p.queued || p.last_ready)) {
    buffer=v4l2_m2m_dst_buf_remove(inst->m2m_ctx);last=p.last_ready;
   }
-  if(!buffer && !p.eos_sent && p.active<SC_PIPE_CREDITS &&
+  if((!buffer || (p.pair_ready && !last)) && !p.eos_sent && !p.output2_input_paused && p.active<SC_PIPE_CREDITS &&
      vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx))) {
-   buffer=v4l2_m2m_src_buf_remove(inst->m2m_ctx);source=buffer!=NULL;
+   struct vb2_v4l2_buffer *input = v4l2_m2m_src_buf_remove(inst->m2m_ctx);
+   if (input) {
+    paired = buffer;
+    buffer = input;
+    source = true;
+   }
   }
   stop=inst->sc_drain_requested && !p.eos_sent && p.submitted==inst->sc_drain_target &&
        p.acked==p.submitted && !v4l2_m2m_num_src_bufs_ready(inst->m2m_ctx);
@@ -72,7 +99,7 @@ static void sc_async_worker(struct work_struct *work)
     spin_lock_irqsave(&inst->sc_frame_lock,irqflags);
     iris_sc_async_progress(inst,&p);
     if(!inst->sc_drain_canceled)
-     mod_delayed_work(system_wq,&inst->sc_async_work,
+     mod_delayed_work(system_unbound_wq,&inst->sc_async_work,
       p.error || ((p.queued || p.last_ready) && vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)) &&
        v4l2_m2m_num_dst_bufs_ready(inst->m2m_ctx)) || time_after_eq(jiffies,inst->sc_async_eos_deadline)?
        0:inst->sc_async_eos_deadline-jiffies);
@@ -83,25 +110,26 @@ static void sc_async_worker(struct work_struct *work)
   data=buffer->vb2_buf.num_planes==1 && !buffer->vb2_buf.planes[0].data_offset?
        vb2_plane_vaddr(&buffer->vb2_buf,0):NULL;
   bytes=source?vb2_get_plane_payload(&buffer->vb2_buf,0):vb2_plane_size(&buffer->vb2_buf,0);
-  if(!data || (source && bytes>vb2_plane_size(&buffer->vb2_buf,0)))ret=-EINVAL;
+  if (paired && paired->vb2_buf.num_planes == 1 && !paired->vb2_buf.planes[0].data_offset) {
+   previous.data = vb2_plane_vaddr(&paired->vb2_buf, 0);
+   previous.size = vb2_plane_size(&paired->vb2_buf, 0);
+  }
+  if((paired && !previous.data) || !data || (source && bytes>vb2_plane_size(&buffer->vb2_buf,0)))ret=-EINVAL;
   else if(last)ret=iris_sc_async_last(inst)?0:-EPROTO;
-  else if(source)ret=iris_sc_async_submit(inst,data,bytes,buffer->vb2_buf.timestamp);
+  else if(source)ret=iris_sc_async_submit(inst,data,bytes,buffer->vb2_buf.timestamp,
+                                          paired ? &previous : NULL);
   else ret=iris_sc_async_read(inst,data,bytes,&stamp,&kind);
   if(!ret && source) {
    buffer->sequence=inst->sequence_out++;
    inst->sc_frames_returned++;
    if(!inst->sc_source_seen)sc_async_source(inst);
-  } else if(!source) {
-   vb2_set_plane_payload(&buffer->vb2_buf,0,ret || last?0:inst->sc_format.capture_size);
-   if(!ret) {
-    buffer->vb2_buf.timestamp=last?0:stamp;
-    buffer->field=V4L2_FIELD_NONE;buffer->sequence=inst->sequence_cap++;
-    buffer->flags&=~(V4L2_BUF_FLAG_KEYFRAME|V4L2_BUF_FLAG_PFRAME|V4L2_BUF_FLAG_BFRAME|V4L2_BUF_FLAG_LAST);
-    buffer->flags|=last?V4L2_BUF_FLAG_LAST:(kind==1 || kind==8)?V4L2_BUF_FLAG_KEYFRAME:kind==4?V4L2_BUF_FLAG_BFRAME:V4L2_BUF_FLAG_PFRAME;
-    if(last){inst->sc_drain_finished=true;v4l2_event_queue_fh(&inst->fh,&eos);}
-   }
   }
-  v4l2_m2m_buf_done(buffer,ret?VB2_BUF_STATE_ERROR:VB2_BUF_STATE_DONE);
+  if (source)
+   v4l2_m2m_buf_done(buffer, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+  else
+   sc_async_finish_capture(inst, buffer, stamp, kind, last, ret);
+  if (paired)
+   sc_async_finish_capture(inst, paired, previous.stamp, previous.kind, false, ret);
   if(ret || last)break;
  }
  if(ret) {
@@ -125,7 +153,7 @@ void iris_sc_async_wake(struct iris_inst *inst)
  unsigned long flags;
  if(!inst || !inst->core->sc8180x_reorder)return;
  spin_lock_irqsave(&inst->sc_frame_lock,flags);
- if(!inst->sc_drain_canceled)mod_delayed_work(system_wq,&inst->sc_async_work,0);
+ if(!inst->sc_drain_canceled)mod_delayed_work(system_unbound_wq,&inst->sc_async_work,0);
  spin_unlock_irqrestore(&inst->sc_frame_lock,flags);
 }
 void iris_sc_async_cancel(struct iris_inst *inst)

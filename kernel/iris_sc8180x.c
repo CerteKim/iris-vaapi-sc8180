@@ -30,7 +30,7 @@ MODULE_PARM_DESC(sc_s2idle_test, "Allow one system s2idle attempt with the boote
 
 static unsigned int sc_test_vpx;
 module_param(sc_test_vpx, uint, 0444);
-MODULE_PARM_DESC(sc_test_vpx, "Experimental V4L2 decode: 0=disabled, 8=VP8, 9=VP9");
+MODULE_PARM_DESC(sc_test_vpx, "Experimental V4L2 decode: 0=disabled, 8=VP8, 9=VP9, 10=VP8+VP9");
 
 static bool sc_test_10bit = true;
 module_param(sc_test_10bit, bool, 0444);
@@ -165,11 +165,16 @@ static ssize_t preflight_show(struct device *dev, struct device_attribute *attr,
 	struct sc8180x_preflight *sc = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf,
-			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=0x60 reqbufs_recycle=%u codecs=h264,hevc%s bit_depth=8 max_width=%u max_height=%u\n",
+			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=0x60 reqbufs_recycle=%u cpu_output2=%u hevc_cpu_output2=%u hevc_p010_output2=%u all_cpu_output2=%u codecs=h264,hevc%s bit_depth=8 max_width=%u max_height=%u\n",
 			  sc_bringup == 115 ? "decode" : "querycap-only",
 			  iris_sc_boot_ready(iris_sc_boot_core(sc->boot)),
 			  sc_bringup == 115,
-			  sc_test_vpx == 8 ? ",vp8" : sc_test_vpx == 9 ? ",vp9" : "",
+			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
+			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
+			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
+			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
+			  sc_test_vpx == 8 ? ",vp8" : sc_test_vpx == 9 ? ",vp9" :
+			  sc_test_vpx == 10 ? ",vp8,vp9" : "",
 			  SC_NEXT_MAX_WIDTH, SC_NEXT_MAX_HEIGHT);
 }
 static ssize_t format_state_show(struct device *dev, struct device_attribute *attr,char *buf)
@@ -260,7 +265,7 @@ int iris_sc8180x_probe(struct platform_device *pdev)
 	if (sc_bringup != 0 && (sc_bringup != 115))
 		return -EINVAL;
 	if (sc_test_vpx && (sc_bringup != 115 ||
-	    (sc_test_vpx != 8 && sc_test_vpx != 9)))
+	    (sc_test_vpx != 8 && sc_test_vpx != 9 && sc_test_vpx != 10)))
 		return -EINVAL;
 	if (sc_test_10bit && sc_bringup != 115)
 		return -EINVAL;

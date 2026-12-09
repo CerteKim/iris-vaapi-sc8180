@@ -94,7 +94,13 @@ struct iris_fmt {
  * @hfi_rc_type: rate control type
  */
 
+#include "iris_sc8180x_import.h"
+struct dma_buf;
+
 struct iris_inst {
+ struct dma_buf *sc_import_output2[SC_IMPORT_COUNT];
+ bool sc_output2_handoff;
+ bool sc_output2_export;
  struct sc_decode_format sc_format;
 	struct list_head		list;
 	struct iris_core		*core;

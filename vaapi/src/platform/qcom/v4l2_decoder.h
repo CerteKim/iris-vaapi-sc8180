@@ -14,6 +14,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "iris_sc8180x_import.h"
+
+#define SC_HANDOFF_CAP 4
 
 struct v4l2_dec_frame {
 	unsigned int index;		/* CAPTURE buffer index */
@@ -23,9 +26,24 @@ struct v4l2_dec_frame {
 	__u32 flags;			/* V4L2_BUF_FLAG_* */
 	__u64 timestamp;
 	uint64_t capture_generation;
+	bool cpu_output2;
+	unsigned int output2_slot_id; /* leased slot + 1, or zero */
 };
 
+#define SC_EXPORT_MAX_SLOTS 24 /* kernel SC_POOL_MAX */
+
 struct v4l2_dec {
+	void *output2_maps[SC_EXPORT_MAX_SLOTS];
+	size_t output2_map_sizes[SC_EXPORT_MAX_SLOTS];
+	struct iris_sc_output2_handoff output2_lease[SC_HANDOFF_CAP];
+	int output2_fds[SC_EXPORT_MAX_SLOTS];
+	unsigned int output2_bytes;
+	bool output2_handoff;
+	unsigned int pending_capture; /* CAPTURE index + 1, already copied */
+	bool draining;
+	bool output2_gpu;
+	bool output2_export;
+	unsigned int output2_reads, output2_returns, output2_exports;
 	int fd;
 	void (*release_fd)(int fd, bool reusable);
 	bool recycle_fd;

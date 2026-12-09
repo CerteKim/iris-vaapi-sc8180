@@ -7,7 +7,11 @@
 char *iris_fd_pool_device(void);
 int iris_fd_pool_supports(const char *device, unsigned int output,
 			  unsigned int capture, bool recycle);
-int iris_fd_pool_take(const char *device);
+int iris_fd_pool_take(const char *device, bool exported_output);
+bool iris_fd_pool_cpu_output2(unsigned int output, unsigned int capture,
+			      unsigned int width, unsigned int height);
+bool iris_fd_pool_export_enabled(int fd);
+void iris_fd_pool_mark_exported(int fd);
 void iris_fd_pool_release(int fd, bool reusable);
 
 #endif

@@ -4,7 +4,7 @@ CFLAGS ?= -O2
 # VA driver callbacks intentionally leave some ABI parameters unused.
 CFLAGS += -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden
 CPPFLAGS += -Isrc $(shell pkg-config --cflags libva libdrm 2>/dev/null)
-LDLIBS += -lva -ldl -pthread
+LDLIBS += -lva -ldl -pthread $(shell pkg-config --libs egl glesv2 gbm)
 
 ifneq ($(shell pkg-config --exists vulkan 2>/dev/null && echo yes),)
 CPPFLAGS += -DVPU_HAVE_VULKAN $(shell pkg-config --cflags vulkan)
@@ -21,12 +21,14 @@ PLATFORM_OBJS = $(PLATFORM_CORE_OBJ) $(QCOM_PLATFORM_OBJ) $(QCOM_V4L2_OBJ) $(QCO
 CODEC_CORE_OBJ = $(BUILD)/codec.o
 H264_CODEC_OBJ = $(BUILD)/h264_codec.o
 HEVC_CODEC_OBJ = $(BUILD)/hevc_codec.o
+VP8_CODEC_OBJ = $(BUILD)/vp8_codec.o
 VP9_CODEC_OBJ = $(BUILD)/vp9_codec.o
-CODEC_OBJS = $(CODEC_CORE_OBJ) $(H264_CODEC_OBJ) $(HEVC_CODEC_OBJ) $(VP9_CODEC_OBJ)
+CODEC_OBJS = $(CODEC_CORE_OBJ) $(H264_CODEC_OBJ) $(HEVC_CODEC_OBJ) $(VP8_CODEC_OBJ) $(VP9_CODEC_OBJ)
 H264_OBJ = $(BUILD)/h264_params.o
 HEVC_OBJ = $(BUILD)/hevc_params.o
 HEVC_REWRITE_OBJ = $(BUILD)/hevc_slice_rewrite.o
 VK_COPY_OBJ = $(BUILD)/vk_copy.o
+GLES_COPY_OBJ = $(BUILD)/gles_copy.o
 TEST_VA = $(BUILD)/test_va
 TEST_V4L2 = $(BUILD)/test_v4l2_dec
 TEST_H264 = $(BUILD)/test_h264_params
@@ -66,7 +68,7 @@ VK_CAPTURE_OBJ = $(BUILD)/decode_vk_capture.o
 STREAM_OBJ = $(BUILD)/decode_stream.o
 DECODE_OBJS = $(DECODE_OBJ) $(SURFACE_OBJ) $(VK_CAPTURE_OBJ) $(STREAM_OBJ)
 DECODE_DEPS = src/decode/decode.h src/decode/decode_internal.h src/codec/types.h \
-	src/platform/platform.h src/codec/codec.h src/vk_copy.h
+	src/platform/platform.h src/codec/codec.h src/vk_copy.h src/gles_copy.h
 
 VAAPI_CORE_OBJ = $(BUILD)/vaapi.o
 VAAPI_CONFIG_OBJ = $(BUILD)/vaapi_config.o
@@ -79,11 +81,11 @@ VAAPI_OBJS = $(VAAPI_CORE_OBJ) $(VAAPI_CONFIG_OBJ) $(VAAPI_SURFACE_OBJ) \
 VAAPI_DEPS = src/vaapi/vaapi_internal.h src/decode/decode.h \
 	src/codec/codec.h src/platform/platform.h
 
-$(DRIVER): $(VAAPI_OBJS) $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ)
+$(DRIVER): $(VAAPI_OBJS) $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ) $(GLES_COPY_OBJ)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -g -fPIC -shared $(CPPFLAGS) -Isrc -o $@ $(VAAPI_OBJS) $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ) $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) -g -fPIC -shared $(CPPFLAGS) -Isrc -o $@ $(VAAPI_OBJS) $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ) $(GLES_COPY_OBJ) $(LDFLAGS) $(LDLIBS)
 
-$(VAAPI_CORE_OBJ): src/vaapi/vaapi.c $(VAAPI_DEPS)
+$(VAAPI_CORE_OBJ): src/vaapi/vaapi.c $(VAAPI_DEPS) src/gles_copy.h src/sc8180x_bringup.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/vaapi/vaapi.c
 
@@ -147,9 +149,17 @@ $(HEVC_CODEC_OBJ): src/codec/hevc/hevc_codec.c src/codec/codec.h src/codec/codec
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/codec/hevc/hevc_codec.c
 
+$(VP8_CODEC_OBJ): src/codec/vp8/vp8_codec.c src/codec/codec.h src/codec/codec_internal.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/codec/vp8/vp8_codec.c
+
 $(VP9_CODEC_OBJ): src/codec/vp9/vp9_codec.c src/codec/codec.h src/codec/codec_internal.h src/sc8180x_bringup.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/codec/vp9/vp9_codec.c
+
+$(GLES_COPY_OBJ): src/gles_copy.c src/gles_copy.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -c -o $@ $<
 
 $(VK_COPY_OBJ): src/vk_copy.c src/vk_copy.h
 	@mkdir -p $(BUILD)
@@ -171,9 +181,9 @@ $(TEST_VA): test/test_va.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< $(LDFLAGS) $(LDLIBS) -lva-drm
 
-$(TEST_V4L2): test/platform/qcom/test_v4l2_decoder.c $(QCOM_V4L2_OBJ) src/platform/qcom/v4l2_decoder.h
+$(TEST_V4L2): test/platform/qcom/test_v4l2_decoder.c $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ) src/platform/qcom/v4l2_decoder.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ)
 
 $(H264_OBJ): src/codec/h264/h264_params.c src/codec/h264/h264_params.h
 	@mkdir -p $(BUILD)
@@ -191,13 +201,13 @@ $(TEST_VP9): test/test_va_vp9.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< $(LDFLAGS) $(LDLIBS) -lva-drm
 
-$(TEST_V4L2_VP9): test/platform/qcom/test_vp9.c $(QCOM_V4L2_OBJ) src/platform/qcom/v4l2_decoder.h
+$(TEST_V4L2_VP9): test/platform/qcom/test_vp9.c $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ) src/platform/qcom/v4l2_decoder.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ)
 
-$(TEST_HEVC): test/platform/qcom/test_hevc.c $(QCOM_V4L2_OBJ) src/platform/qcom/v4l2_decoder.h
+$(TEST_HEVC): test/platform/qcom/test_hevc.c $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ) src/platform/qcom/v4l2_decoder.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ)
 
 $(TEST_HEVC_PARAMS): test/codec/test_hevc_params.c $(HEVC_OBJ) src/codec/hevc/hevc_params.h
 	@mkdir -p $(BUILD)
@@ -213,7 +223,7 @@ $(TEST_VA_STRESS): test/test_va_stress.c
 
 $(TEST_SURFACE_FENCE): test/platform/qcom/test_surface_fence.c $(QCOM_V4L2_OBJ) src/platform/qcom/surface_fence.h src/platform/qcom/v4l2_decoder.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ $< $(QCOM_V4L2_OBJ) $(QCOM_FD_POOL_OBJ)
 
 $(TEST_PLATFORM): test/platform/test_platform.c $(PLATFORM_OBJS) src/platform/platform.h
 	@mkdir -p $(BUILD)
@@ -230,9 +240,9 @@ $(BUILD)/test_vp9_continuation: test/test_vp9_continuation.c src/decode/decode.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ test/test_vp9_continuation.c src/decode/decode.c src/decode/surface.c $(LDLIBS)
 
-$(BUILD)/test_surfaces_epoch: test/test_surfaces_epoch.c $(DECODE_OBJS) src/decode/decode_internal.h
+$(BUILD)/test_surfaces_epoch: test/test_surfaces_epoch.c $(DECODE_OBJS) $(GLES_COPY_OBJ) src/decode/decode_internal.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ test/test_surfaces_epoch.c $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ test/test_surfaces_epoch.c $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ) $(GLES_COPY_OBJ) $(LDLIBS)
 
 check: $(TEST_H264) $(TEST_HEVC_PARAMS) $(TEST_HEVC_REWRITE) $(TEST_PLATFORM) $(TEST_CODEC) $(BUILD)/test_vp9_continuation $(BUILD)/test_surfaces_epoch
 	./$(TEST_H264)

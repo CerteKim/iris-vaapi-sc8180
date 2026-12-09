@@ -10,6 +10,7 @@
 #ifndef VPU_VAAPI_PLATFORM_H
 #define VPU_VAAPI_PLATFORM_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,6 +28,8 @@ struct vpu_decoded_frame {
 	uint32_t flags;
 	uint64_t timestamp;
 	uint64_t capture_generation;
+	bool cpu_output2;
+	unsigned int output2_slot_id; /* leased slot + 1, or zero */
 };
 
 enum vpu_platform_quirk {

@@ -175,21 +175,17 @@ static int h264_random_access(const struct h264_codec *codec)
 	size_t offset = 0;
 
 	while (offset + 3 < codec->slice_length) {
-		int prefix = vpu_codec_has_start_code(codec->slice_data + offset,
-						 codec->slice_length - offset);
+		int prefix = 0;
+		size_t pos = vpu_codec_find_start_code(codec->slice_data,
+						       codec->slice_length,
+						       offset, &prefix);
 
-		if (!prefix) {
-			offset++;
-			continue;
-		}
-		offset += prefix;
+		if (!prefix)
+			break;
+		offset = pos + prefix;
 		if (offset < codec->slice_length &&
 		    (codec->slice_data[offset] & 0x1f) == 5)
 			return 1;
-		while (offset < codec->slice_length &&
-		       !vpu_codec_has_start_code(codec->slice_data + offset,
-						 codec->slice_length - offset))
-			offset++;
 	}
 	return 0;
 }
@@ -201,24 +197,22 @@ static int h264_update_pps_defaults(struct h264_codec *codec)
  int inferred_l0=-1,inferred_l1=-1;
 
 	while (offset + 3 < codec->slice_length) {
-		int prefix = vpu_codec_has_start_code(codec->slice_data + offset,
-						 codec->slice_length - offset);
+		int prefix = 0;
+		size_t pos = vpu_codec_find_start_code(codec->slice_data,
+						       codec->slice_length,
+						       offset, &prefix);
 		size_t start;
 		size_t end;
 		int mask;
   unsigned int parsed_mb,parsed_type;
 		const VASliceParameterBufferH264 *slice;
 
-		if (!prefix) {
-			offset++;
-			continue;
-		}
-		start = offset + prefix;
-		end = start;
-		while (end < codec->slice_length &&
-		       !vpu_codec_has_start_code(codec->slice_data + end,
-						 codec->slice_length - end))
-			end++;
+		if (!prefix)
+			break;
+		start = pos + prefix;
+		end = vpu_codec_find_start_code(codec->slice_data,
+						codec->slice_length,
+						start, NULL);
 		if (end <= start || (codec->slice_data[start] & 0x1f) < 1 ||
 		    (codec->slice_data[start] & 0x1f) > 5) {
 			if (vpu_sc8180x_flexible() && end > start &&

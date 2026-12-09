@@ -45,6 +45,8 @@ static unsigned int v4l2_codec_format(enum vpu_codec_id codec)
 	switch (codec) {
 	case VPU_CODEC_HEVC:
 		return V4L2_PIX_FMT_HEVC;
+	case VPU_CODEC_VP8:
+		return V4L2_PIX_FMT_VP8;
 	case VPU_CODEC_VP9:
 		return V4L2_PIX_FMT_VP9;
 	case VPU_CODEC_H264:
@@ -134,7 +136,7 @@ static char *qcom_iris_discover_device(void)
 			continue;
 		/* Compressed OUTPUT + raw CAPTURE distinguishes the decoder
 		 * from the Iris encoder, which shares the same driver name. */
-		for (int codec = VPU_CODEC_H264; codec <= VPU_CODEC_VP9; codec++) {
+		for (int codec = VPU_CODEC_H264; codec <= VPU_CODEC_VP8; codec++) {
 			if (qcom_iris_supports(devices.gl_pathv[i], codec, VPU_PIXEL_FORMAT_NV12) ||
 			    qcom_iris_supports(devices.gl_pathv[i], codec, VPU_PIXEL_FORMAT_P010)) {
 				device = strdup(devices.gl_pathv[i]);
@@ -170,8 +172,19 @@ static int qcom_iris_open(void *session, const char *device,
 {
 	enum iris_fd_mode mode = fd_mode();
 
+	bool output2 = codec == VPU_CODEC_VP9 && format == VPU_PIXEL_FORMAT_NV12 &&
+		       vpu_sc_output2_test(width, height);
+
+	/* The import test uses a dedicated file. An export test can consume a
+	 * pre-opened file, but the kernel's handoff flag is file-local and sticky. */
+	if (output2 && !vpu_sc_output2_export())
+		return v4l2_dec_open(session, device, width, height, v4l2_codec_format(codec),
+				     (unsigned int)format);
 	if (mode != IRIS_FD_DEFAULT) {
-		int fd = iris_fd_pool_take(device);
+		int fd = iris_fd_pool_take(device, output2 ||
+			(mode == IRIS_FD_RECYCLE &&
+			 iris_fd_pool_cpu_output2(v4l2_codec_format(codec), (unsigned int)format,
+						  width, height)));
 
 		if (fd < 0) {
 			fprintf(stderr, "[iris-fd] no available handle: %s\n",
@@ -202,6 +215,8 @@ static int qcom_iris_dequeue_frame(void *session, struct vpu_decoded_frame *fram
 	frame->flags = native.flags;
 	frame->timestamp = native.timestamp;
 	frame->capture_generation = native.capture_generation;
+	frame->cpu_output2 = native.cpu_output2;
+	frame->output2_slot_id = native.output2_slot_id;
 	return ret;
 }
 
@@ -246,7 +261,16 @@ static int qcom_iris_handle_events(void *session, int *changed)
 static int qcom_iris_requeue_frame(void *session,
 				      const struct vpu_decoded_frame *frame)
 {
-	return v4l2_dec_qcap_idx(session, frame->index);
+	struct v4l2_dec *d = session;
+
+	/* The CPU copy and destination fence have completed. Keep at most
+	 * one source slot until the next input is queued. */
+	if (frame->cpu_output2 && !d->draining && !d->pending_capture &&
+	    frame->index < SC_HANDOFF_CAP && d->output2_lease[frame->index].token) {
+		d->pending_capture = frame->index + 1;
+		return 0;
+	}
+	return v4l2_dec_qcap_idx(d, frame->index);
 }
 
 static int qcom_iris_requeue_index(void *session, unsigned int index)

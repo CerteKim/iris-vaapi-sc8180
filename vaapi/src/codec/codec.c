@@ -15,6 +15,7 @@ struct vpu_codec {
 static const struct vpu_codec_ops *const codecs[] = {
 	&vpu_h264_codec_ops,
 	&vpu_hevc_codec_ops,
+	&vpu_vp8_codec_ops,
 	&vpu_vp9_codec_ops,
 };
 
@@ -24,6 +25,7 @@ static const VAProfile codec_profiles[] = {
 	VAProfileH264High,
 	VAProfileHEVCMain,
 	VAProfileHEVCMain10,
+	VAProfileVP8Version0_3,
 	VAProfileVP9Profile0,
 	VAProfileVP9Profile2,
 };
@@ -172,6 +174,35 @@ int vpu_codec_has_start_code(const uint8_t *data, size_t size)
 	if (size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
 		return 3;
 	return 0;
+}
+
+size_t vpu_codec_find_start_code(const uint8_t *data, size_t size,
+				 size_t from, int *prefix_out)
+{
+	while (from + 3 <= size) {
+		const uint8_t *z = memchr(data + from, 0, size - from - 2);
+
+		if (!z)
+			break;
+		from = (size_t)(z - data);
+		if (data[from + 1] == 0) {
+			if (data[from + 2] == 1) {
+				if (prefix_out)
+					*prefix_out = 3;
+				return from;
+			}
+			if (from + 4 <= size && data[from + 2] == 0 &&
+			    data[from + 3] == 1) {
+				if (prefix_out)
+					*prefix_out = 4;
+				return from;
+			}
+		}
+		from++;
+	}
+	if (prefix_out)
+		*prefix_out = 0;
+	return size;
 }
 
 int vpu_codec_append(uint8_t **buffer, size_t *length, size_t *capacity,

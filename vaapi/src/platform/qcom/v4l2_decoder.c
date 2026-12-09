@@ -20,8 +20,95 @@
 #include <stdint.h>
 
 #include "v4l2_decoder.h"
+#include "fd_pool.h"
 #include "surface_fence.h"
 #include "sc8180x_bringup.h"
+#include <drm.h>
+#include <msm_drm.h>
+
+static int register_imported_output2(struct v4l2_dec *d)
+{
+	struct iris_sc_import_output2 pool;
+	int drm = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+	int i = 0, ret = 0;
+
+	if (drm < 0)
+		return -errno;
+	while (i < SC_IMPORT_COUNT) {
+		struct drm_msm_gem_new alloc = { .size = SC_IMPORT_BYTES, .flags = 0x080000 };
+		struct drm_prime_handle prime = { .flags = DRM_CLOEXEC | DRM_RDWR, .fd = -1 };
+		struct drm_gem_close release = {0};
+
+		if (ioctl(drm, DRM_IOCTL_MSM_GEM_NEW, &alloc) < 0) {
+			if (errno != EINVAL && errno != EOPNOTSUPP) {
+				ret = -errno;
+				goto out;
+			}
+			alloc.flags = MSM_BO_WC;
+			if (ioctl(drm, DRM_IOCTL_MSM_GEM_NEW, &alloc) < 0) {
+				ret = -errno;
+				goto out;
+			}
+		}
+		prime.handle = release.handle = alloc.handle;
+		if (ioctl(drm, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) < 0)
+			ret = -errno;
+		if (ioctl(drm, DRM_IOCTL_GEM_CLOSE, &release) < 0 && !ret)
+			ret = -errno;
+		if (ret) {
+			if (prime.fd >= 0)
+				close(prime.fd);
+			goto out;
+		}
+		pool.fds[i++] = prime.fd;
+	}
+	if (!d->output2_gpu) {
+		for (int j = 0; j < SC_IMPORT_COUNT; j++) {
+			void *map = mmap(NULL, SC_IMPORT_BYTES, PROT_READ,
+					 MAP_SHARED, pool.fds[j], 0);
+
+			if (map == MAP_FAILED) {
+				ret = -errno;
+				goto out;
+			}
+			d->output2_maps[j] = map;
+		}
+	}
+	if (ioctl(d->fd, VIDIOC_IRIS_SC_IMPORT_OUTPUT2, &pool) < 0) {
+		ret = -errno;
+	} else {
+		struct iris_sc_output2_handoff req = { .op = IRIS_SC_OUTPUT2_ENABLE };
+
+		if (ioctl(d->fd, VIDIOC_IRIS_SC_OUTPUT2_HANDOFF, &req) < 0)
+			ret = -errno;
+	}
+out:
+	if (!ret && d->output2_gpu)
+		for (int j = 0; j < SC_IMPORT_COUNT; j++)
+			d->output2_fds[j] = pool.fds[j];
+	else
+		while (i)
+			close(pool.fds[--i]);
+	close(drm);
+	d->output2_handoff = !ret;
+	return ret;
+}
+
+static int enable_exported_output2(struct v4l2_dec *d)
+{
+	struct iris_sc_output2_handoff req = { .op = IRIS_SC_OUTPUT2_ENABLE_EXPORT };
+
+	for (unsigned int i = 0; i < SC_EXPORT_MAX_SLOTS; i++)
+		d->output2_fds[i] = -1;
+	if (!iris_fd_pool_export_enabled(d->fd)) {
+		if (ioctl(d->fd, VIDIOC_IRIS_SC_OUTPUT2_HANDOFF, &req) < 0)
+			return -errno;
+		iris_fd_pool_mark_exported(d->fd);
+	}
+	d->output2_export = true;
+	d->output2_handoff = true;
+	return 0;
+}
 
 #define OUT_BUFFERS	16
 #define CAP_BUFFERS	20
@@ -504,6 +591,28 @@ int v4l2_dec_open_fd(struct v4l2_dec *d, int fd, bool recycle,
 		goto error;
 	}
 
+	bool cpu_export = recycle &&
+			  iris_fd_pool_cpu_output2(pixelformat, cap_pixelformat, width, height);
+	if (cpu_export || (cap_pixelformat == V4L2_PIX_FMT_NV12 && pixelformat == V4L2_PIX_FMT_VP9 &&
+			   vpu_sc_output2_test(width, height))) {
+		unsigned int cap_size = cap_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+
+		d->output2_bytes = (cpu_export && cap_size) ? cap_size :
+			SC_IMPORT_BYTES * (cap_pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1);
+		d->output2_gpu = cap_pixelformat == V4L2_PIX_FMT_NV12 && vpu_sc_output2_gpu(width, height);
+		if (vpu_sc_output2_export() || cpu_export) {
+			ret = enable_exported_output2(d);
+		} else if (geteuid() == 0) {
+			ret = register_imported_output2(d);
+		} else {
+			ret = -EPERM;
+		}
+		if (ret) {
+			fprintf(stderr, "VA OUTPUT2 handoff setup: %s\n", strerror(-ret));
+			goto error;
+		}
+	}
+
 	/* Chrome can release a VA surface for presentation before a stateful
 	 * decoder has emitted that frame in display order.  Decode-order output
 	 * makes reference frames available early enough for the driver's stable
@@ -683,6 +792,18 @@ int v4l2_dec_poll_cap(struct v4l2_dec *d, int timeout_ms)
 	return ret;
 }
 
+static int release_pending_capture(struct v4l2_dec *d)
+{
+	int ret;
+
+	if (!d->pending_capture)
+		return 0;
+	ret = v4l2_dec_qcap_idx(d, d->pending_capture - 1);
+	if (!ret)
+		d->pending_capture = 0;
+	return ret;
+}
+
 int v4l2_dec_feed(struct v4l2_dec *d, const void *data, size_t len,
 		  uint64_t timestamp)
 {
@@ -711,7 +832,10 @@ int v4l2_dec_feed(struct v4l2_dec *d, const void *data, size_t len,
 		return -errno;
 	}
 
-	return 0;
+	/* QBUF has accepted the input. An error returning the previous
+	 * CAPTURE must not cause the caller to resubmit this input. */
+	int ret = release_pending_capture(d);
+	return ret == -EAGAIN ? -EIO : ret;
 }
 
 /* Handle a DRC event if one is pending; returns 1 if CAPTURE was (re)built. */
@@ -751,6 +875,10 @@ int v4l2_dec_handle_events(struct v4l2_dec *d, int *changed)
 				    d->cap_fmt.fmt.pix_mp.height)
 				continue;
 
+			ret = release_pending_capture(d);
+			if (ret)
+				return ret;
+
 			/* Re-read G_FMT inside and renegotiate CAPTURE. */
 			d->width = fmt.fmt.pix_mp.width;
 			d->height = fmt.fmt.pix_mp.height;
@@ -763,11 +891,32 @@ int v4l2_dec_handle_events(struct v4l2_dec *d, int *changed)
 	return 0;
 }
 
+static int cache_output2_fd(struct v4l2_dec *d, const struct iris_sc_output2_handoff *lease)
+{
+	if (d->output2_export && d->output2_fds[lease->slot] < 0) {
+		struct iris_sc_output2_export_fd req = {
+			.timestamp = lease->timestamp,
+			.slot = lease->slot,
+			.token = lease->token,
+			.fd = -1,
+		};
+
+		if (xioctl(d->fd, VIDIOC_IRIS_SC_OUTPUT2_EXPORT, &req) < 0)
+			return -errno;
+		if (req.fd < 0)
+			return -EPROTO;
+		d->output2_fds[lease->slot] = req.fd;
+		d->output2_exports++;
+	}
+	return 0;
+}
+
 /* Dequeue one CAPTURE frame; returns 0, 1 at EOS, -EAGAIN if none ready. */
 int v4l2_dec_dqcap(struct v4l2_dec *d, struct v4l2_dec_frame *frame)
 {
 	struct v4l2_buffer b;
 	struct v4l2_plane plane;
+	int ret;
 
 	memset(&b, 0, sizeof(b));
 	memset(&plane, 0, sizeof(plane));
@@ -782,6 +931,8 @@ int v4l2_dec_dqcap(struct v4l2_dec *d, struct v4l2_dec_frame *frame)
 		return -errno;
 	}
 
+	if (b.index >= d->cap_count)
+		return -EPROTO;
 	frame->index = b.index;
 	frame->bytesused = b.m.planes[0].bytesused;
 	frame->width = d->width;
@@ -792,13 +943,60 @@ int v4l2_dec_dqcap(struct v4l2_dec *d, struct v4l2_dec_frame *frame)
 	frame->timestamp = b.timestamp.tv_sec * 1000000000ULL +
 			   b.timestamp.tv_usec * 1000ULL;
 	frame->capture_generation = d->cap_generation;
+	frame->cpu_output2 = false;
+	frame->output2_slot_id = 0;
 	d->cap_queued[b.index] = 0;
 	if (vpu_sc8180x_bringup() && (b.flags & V4L2_BUF_FLAG_ERROR))
 		return -EIO;
 	if (b.flags & V4L2_BUF_FLAG_LAST)
 		d->eos = 1;
+	if (d->output2_handoff && !d->eos) {
+		struct iris_sc_output2_handoff req = {
+			.op = IRIS_SC_OUTPUT2_ACQUIRE, .timestamp = frame->timestamp,
+		};
+
+		if (frame->bytesused || !req.timestamp || b.index >= SC_HANDOFF_CAP ||
+		    d->output2_lease[b.index].token)
+			return -EPROTO;
+		if (xioctl(d->fd, VIDIOC_IRIS_SC_OUTPUT2_HANDOFF, &req) < 0)
+			return -errno;
+		if (req.slot >= (d->output2_export ? SC_EXPORT_MAX_SLOTS : SC_IMPORT_COUNT) || !req.token ||
+		    (!d->output2_export && !d->output2_gpu && !d->output2_maps[req.slot]))
+			return -EPROTO;
+		d->output2_lease[b.index] = req;
+		if (d->output2_export && !d->output2_gpu) {
+			if (!d->output2_maps[req.slot]) {
+				ret = cache_output2_fd(d, &req);
+				if (ret)
+					goto return_lease;
+				off_t dmabuf_sz = lseek(d->output2_fds[req.slot], 0, SEEK_END);
+				size_t map_sz = dmabuf_sz > 0 ? (size_t)dmabuf_sz : d->output2_bytes;
+				void *map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED,
+						 d->output2_fds[req.slot], 0);
+				if (map == MAP_FAILED) {
+					ret = -errno;
+					goto return_lease;
+				}
+				d->output2_maps[req.slot] = map;
+				d->output2_map_sizes[req.slot] = map_sz;
+			}
+			frame->cpu_output2 = true;
+		}
+		frame->mem = d->output2_maps[req.slot];
+		if (d->output2_gpu)
+			frame->output2_slot_id = req.slot + 1;
+		frame->bytesused = d->output2_map_sizes[req.slot] ?
+			(unsigned int)d->output2_map_sizes[req.slot] : d->output2_bytes;
+		d->output2_reads++;
+	}
 
 	return d->eos ? 1 : 0;
+
+return_lease:
+	{
+		int release = v4l2_dec_qcap_idx(d, b.index);
+		return release ? release : ret;
+	}
 }
 
 int v4l2_dec_qcap_idx(struct v4l2_dec *d, unsigned int index)
@@ -809,6 +1007,20 @@ int v4l2_dec_qcap_idx(struct v4l2_dec *d, unsigned int index)
 		return -EINVAL;
 	if (d->cap_queued[index])
 		return 0;
+	if (d->output2_handoff) {
+		struct iris_sc_output2_handoff *lease;
+
+		if (index >= SC_HANDOFF_CAP)
+			return -ERANGE;
+		lease = &d->output2_lease[index];
+		if (lease->token) {
+			lease->op = IRIS_SC_OUTPUT2_RETURN;
+			if (xioctl(d->fd, VIDIOC_IRIS_SC_OUTPUT2_HANDOFF, lease) < 0)
+				return -errno;
+			memset(lease, 0, sizeof(*lease));
+			d->output2_returns++;
+		}
+	}
 	memset(&d->cap_meta[index].m.planes[0], 0,
 	       sizeof(d->cap_meta[index].m.planes[0]));
 	if (d->cap_memory == V4L2_MEMORY_DMABUF) {
@@ -831,8 +1043,29 @@ int v4l2_dec_export(struct v4l2_dec *d, unsigned int cap_index, int *fd,
 		    unsigned int *pitch, unsigned int *size)
 {
 	struct v4l2_exportbuffer exp;
-	struct v4l2_plane *pl = &d->cap_meta[cap_index].m.planes[0];
+	struct v4l2_plane *pl;
 
+	if (cap_index >= d->cap_count)
+		return -EINVAL;
+	pl = &d->cap_meta[cap_index].m.planes[0];
+	if (d->output2_gpu) {
+		const struct iris_sc_output2_handoff *lease;
+
+		if (cap_index >= SC_HANDOFF_CAP)
+			return -EINVAL;
+		lease = &d->output2_lease[cap_index];
+		if (!lease->token || lease->slot >= (d->output2_export ? SC_EXPORT_MAX_SLOTS : SC_IMPORT_COUNT))
+			return -EINVAL;
+		int ret = cache_output2_fd(d, lease);
+		if (ret)
+			return ret;
+		*fd = fcntl(d->output2_fds[lease->slot], F_DUPFD_CLOEXEC, 0);
+		if (*fd < 0)
+			return -errno;
+		*pitch = d->cap_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+		*size = SC_IMPORT_BYTES;
+		return 0;
+	}
 	memset(&exp, 0, sizeof(exp));
 	if (d->cap_memory == V4L2_MEMORY_DMABUF) {
 		*fd = fcntl(d->cap_dmabuf_fds[cap_index], F_DUPFD_CLOEXEC, 0);
@@ -884,6 +1117,12 @@ int v4l2_dec_dqout(struct v4l2_dec *d)
 int v4l2_dec_flush(struct v4l2_dec *d)
 {
 	struct v4l2_decoder_cmd cmd;
+	int ret;
+
+	d->draining = true;
+	ret = release_pending_capture(d);
+	if (ret)
+		return ret;
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.cmd = V4L2_DEC_CMD_STOP;
@@ -893,7 +1132,7 @@ int v4l2_dec_flush(struct v4l2_dec *d)
 int v4l2_dec_stop(struct v4l2_dec *d)
 {
 	enum v4l2_buf_type type;
-	int ret = 0;
+	int ret = release_pending_capture(d);
 
 	/* A stateful decoder must stop accepting compressed input before its
 	 * decoded-output buffers are torn down.  For qcom-iris this ordering is
@@ -1015,6 +1254,18 @@ void v4l2_dec_close(struct v4l2_dec *d)
 			close(d->fd);
 		}
 	}
+	for (i = 0; i < (d->output2_export ? SC_EXPORT_MAX_SLOTS : SC_IMPORT_COUNT); i++) {
+		if (d->output2_maps[i]) {
+			size_t map_sz = d->output2_map_sizes[i] ?
+				d->output2_map_sizes[i] : d->output2_bytes;
+			munmap(d->output2_maps[i], map_sz);
+		}
+		if (d->output2_handoff && (d->output2_gpu || d->output2_export) && d->output2_fds[i] >= 0)
+			close(d->output2_fds[i]);
+	}
+	if (d->output2_handoff)
+		fprintf(stderr, "[vpu-handoff] shared_source=%u returned=%u exports=%u\n",
+			d->output2_reads, d->output2_returns, d->output2_exports);
 	memset(d, 0, sizeof(*d));
 	d->fd = -1;
 }

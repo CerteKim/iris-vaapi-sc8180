@@ -7,6 +7,7 @@
  * its reservation fence signalled. */
 
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -54,12 +55,41 @@ finish_vk_copy(struct vpu_decode_ctx *ctx, unsigned int index, int wait)
 	return finish_ret ? finish_ret : 1;
 }
 
+static int finish_submission(struct vpu_decode_ctx *ctx, int wait)
+{
+	if (!ctx->submitted.pending)
+		return 0;
+	struct pollfd p = { .fd = ctx->submitted.fd, .events = POLLIN };
+	int ret;
+	do {
+		ret = poll(&p, 1, wait ? -1 : 0);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0)
+		return -errno;
+	if (!ret)
+		return -EAGAIN;
+	if ((p.revents & (POLLERR | POLLNVAL)) || !(p.revents & POLLIN))
+		return -EIO;
+	struct vpu_surface *s = find_surface(ctx, ctx->submitted.id);
+	if (s && s->generation == ctx->submitted.generation) {
+		s->present_gpu_write = 0;
+		s->initialized = s->own_layout = 1;
+		surfaces_mark_decoded(ctx, s);
+	}
+	close(ctx->submitted.fd);
+	ctx->submitted.pending = 0;
+	return vpu_platform_session_requeue_index(ctx->session, ctx->submitted.index);
+}
+
 int
 reap_vk_copies(struct vpu_decode_ctx *ctx, int wait_all)
 {
 	unsigned int i;
 	int ret;
 
+	ret = finish_submission(ctx, wait_all);
+	if (ret && ret != -EAGAIN)
+		return ret;
 	if (!ctx->vk_copy)
 		return 0;
 	for (i = 0; i < ARRAY_SIZE(ctx->pending_copies); i++) {
@@ -78,9 +108,8 @@ forget_vk_capture_buffers(struct vpu_decode_ctx *ctx)
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(ctx->vk_capture_keys); i++) {
-		if (ctx->vk_capture_keys[i])
-			vpu_vk_copy_forget(ctx->vk_copy,
-					    ctx->vk_capture_keys[i]);
+		vpu_vk_copy_forget(ctx->vk_copy, ctx->vk_capture_keys[i]);
+		vpu_gles_copy_forget(ctx->gles_copy, ctx->vk_capture_keys[i]);
 	}
 	ctx->vk_capture_generation = 0;
 	memset(ctx->vk_capture_keys, 0, sizeof(ctx->vk_capture_keys));
@@ -91,6 +120,8 @@ finish_vk_surface(struct vpu_decode_ctx *ctx, VASurfaceID id, int wait)
 {
 	unsigned int i;
 
+	if (ctx->submitted.pending && ctx->submitted.id == id)
+		return finish_submission(ctx, wait);
 	for (i = 0; i < ARRAY_SIZE(ctx->pending_copies); i++) {
 		int ret;
 
@@ -111,13 +142,15 @@ surface_vk_submit(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 		  const struct vpu_decoded_frame *frame)
 {
 	unsigned int pitch, source_size;
+	const int output2 = frame->output2_slot_id != 0;
+	unsigned int key_index = output2 ? frame->output2_slot_id - 1 : frame->index;
 	unsigned int slot;
 	struct vpu_vk_job *job;
 	int source_fd, ret, completed = 0;
 
-	if (!ctx->vk_copy || ctx->vk_copy_failed)
+	if ((!ctx->vk_copy && !(output2 && ctx->gles_copy)) || ctx->vk_copy_failed)
 		return -ENOTSUP;
-	if (frame->index >= ARRAY_SIZE(ctx->vk_capture_keys))
+	if (key_index >= ARRAY_SIZE(ctx->vk_capture_keys))
 		return -ERANGE;
 	if (ctx->vk_capture_generation != frame->capture_generation) {
 		ret = reap_vk_copies(ctx, 1);
@@ -126,9 +159,12 @@ surface_vk_submit(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 		forget_vk_capture_buffers(ctx);
 		ctx->vk_capture_generation = frame->capture_generation;
 	}
-	if (!ctx->vk_capture_keys[frame->index])
-		ctx->vk_capture_keys[frame->index] = __atomic_add_fetch(
+	if (!ctx->vk_capture_keys[key_index]) {
+		ctx->vk_capture_keys[key_index] = __atomic_add_fetch(
 			&g_buffer_serial, 1, __ATOMIC_RELAXED);
+		if (output2)
+			ctx->output2_vk_sources++;
+	}
 	ret = vpu_platform_session_export_frame(ctx->session, frame->index, &source_fd, &pitch,
 			      &source_size);
 	if (ret)
@@ -137,6 +173,61 @@ surface_vk_submit(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 	 * reliably observe reservation fences attached after that import, so
 	 * finish the GPU copy before returning a dequeued exported surface.  The
 	 * decode-only path below remains fully asynchronous. */
+	if (output2) {
+		uint64_t start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
+
+		if (pitch != 3840 || frame->width != 3840 ||
+		    frame->height < 2160 || ALIGN_TO(frame->height, 32) != 2176 ||
+		    s->sw != 3840 || s->sh < 2160 || ALIGN_TO(s->sh, 32) != 2176 ||
+		    s->fourcc != VPU_PIXEL_FORMAT_NV12 || !s->present_gpu_write ||
+		    source_size != 12533760u) {
+			fprintf(stderr, "vpu-vaapi: OUTPUT2 layout %ux%u pitch=%u size=%u, VA %ux%u format=%#x\n",
+				frame->width, frame->height, pitch, source_size,
+				s->sw, s->sh, s->fourcc);
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = finish_submission(ctx, 1);
+		if (ret)
+			goto out;
+		if (ctx->gles_copy)
+			ret = vpu_gles_copy_nv12(ctx->gles_copy, ctx->vk_capture_keys[key_index],
+						source_fd, s->backing_serial, s->bfd);
+		else
+			ret = vpu_vk_copy_nv12_2160p(ctx->vk_copy, ctx->vk_capture_keys[key_index],
+						    source_fd, source_size,
+						    s->backing_serial, s->bfd, s->bsize);
+		if (!ret && ctx->gles_copy && vpu_gles_submit_enabled()) {
+			int fd = vpu_gles_take_fence(ctx->gles_copy);
+			if (fd >= 0) {
+				ctx->submitted.fd = fd;
+				ctx->submitted.index = frame->index;
+				ctx->submitted.id = s->id;
+				ctx->submitted.generation = s->generation;
+				ctx->submitted.pending = 1;
+				ctx->gpu_submissions++;
+				if (ctx->stats_enabled) {
+					ctx->stats_vk_copy_ns += vpu_monotonic_ns() - start;
+					ctx->stats_vk_copy_frames++;
+					ctx->stats_vk_copy_bytes += 3840u * 3240u;
+				}
+				goto out;
+			}
+			s->present_gpu_write = 0;
+		} else if (!ret)
+			ret = surface_finish_write(ctx->session, s);
+		if (!ret) {
+			s->initialized = 1;
+			s->own_layout = 1;
+			if (ctx->stats_enabled) {
+				ctx->stats_vk_copy_ns += vpu_monotonic_ns() - start;
+				ctx->stats_vk_copy_bytes += 3840u * (2160u + 1080u);
+				ctx->stats_vk_copy_frames++;
+			}
+			completed = 1;
+		}
+		goto out;
+	}
 	if (s->exported) {
 		uint64_t start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
 
@@ -195,6 +286,11 @@ surface_vk_submit(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 out:
 	close(source_fd);
 	if (ret) {
+		if (output2) {
+			fprintf(stderr, "vpu-vaapi: OUTPUT2 GPU transfer failed: %s\n",
+				strerror(-ret));
+			return ret;
+		}
 		ctx->stats_vk_copy_fallbacks++;
 		if (!ctx->vk_copy_failed)
 			fprintf(stderr,

@@ -217,7 +217,7 @@ static int iris_hfi_gen1_session_open_packet(struct iris_inst *inst,
 		codec = HFI_VIDEO_CODEC_H264;
 		break;
 	case V4L2_PIX_FMT_VP8:
-		if (inst->domain != DECODER || inst->core->sc8180x_test_vpx != 8)
+		if (inst->domain != DECODER || !iris_sc8180x_has_vp8(inst->core))
 			return -EOPNOTSUPP;
 		codec = HFI_VIDEO_CODEC_VP8;
 		break;

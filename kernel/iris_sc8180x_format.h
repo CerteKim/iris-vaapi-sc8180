@@ -18,10 +18,10 @@
 #define SC_NEXT_MAX_ALLOCATION (32u * 1024u * 1024u)
 #define SC_NEXT_MAX_SESSION_BYTES (256u * 1024u * 1024u)
 #define SC_UHD_MAX_SESSION_BYTES (768u * 1024u * 1024u)
+#define SC_HEVC_MAIN10_2160P_SESSION_BYTES (800u * 1024u * 1024u)
 /* VP9 3840x2160 firmware scratch (HFI type 6) is 103680000 bytes.
  * The previous 64 MiB cap rejected that requirements reply with -E2BIG.
  * 192 MiB covers that buffer and the larger allowed picture area.
- * The 768 MiB session total remains the budget for every buffer together.
  */
 #define SC_UHD_MAX_SCRATCH (192u * 1024u * 1024u)
 #define SC_NEXT_H264 2u
@@ -39,6 +39,10 @@
 static inline int sc_codec_uses_decode_order(unsigned int codec)
 {
  return codec==SC_NEXT_H264 || codec==SC_NEXT_HEVC;
+}
+static inline int sc_codec_is_vpx(unsigned int codec)
+{
+ return codec==SC_NEXT_VP8 || codec==SC_NEXT_VP9;
 }
 
 struct sc_decode_format {
@@ -107,6 +111,12 @@ static inline int sc_next_requirements(const struct sc_decode_format *f,const un
  unsigned int i,total=SC_NEXT_INPUT_BYTES;
  unsigned int limit = sc_format_above_1080p(f) ?
                       SC_UHD_MAX_SESSION_BYTES : SC_NEXT_MAX_SESSION_BYTES;
+ /* 18 TP10 reference pictures and 18 P010 outputs bring the observed
+  * 2160p Main 10 firmware requirements to 827264768 bytes including input.
+  */
+ if ((f->codec == SC_NEXT_HEVC || f->codec == SC_NEXT_VP9) &&
+     f->bit_depth == 10 && sc_format_above_1080p(f))
+  limit = SC_HEVC_MAIN10_2160P_SESSION_BYTES;
  if (!f->capture_size || output[1]<sc_format_linear_bytes(f)) return -EPROTO;
  for(i=0;i<2;i++) {
   if(!output[i] || output[i]>SC_NEXT_MAX_ALLOCATION || !count[i] || count[i]>24) return -EPROTO;
@@ -204,7 +214,7 @@ static inline void sc_next_copy_capture(unsigned char *dst,
 static inline int sc_next_sequence_bounded(const unsigned int *p,unsigned int bytes,unsigned int sid,struct sc_decode_format *f,unsigned int reorder)
 {
  unsigned int at=6,n,i,seen=0,words=bytes/4,coded_w=0,coded_h=0,crop_w=0,crop_h=0;
- int vp9 = f->codec == SC_NEXT_VP9;
+ int vpx = sc_codec_is_vpx(f->codec);
  struct sc_decode_format actual;
  if(bytes<24 || bytes>1024 || bytes%4 || p[0]!=bytes || p[1]!=0x21001 || !sid || p[2]!=sid || p[3]!=0x1000003 || p[4]!=0x1000001 || !p[5] || p[5]>16)return 0;
  for(i=0;i<p[5];i++) {
@@ -224,8 +234,8 @@ static inline int sc_next_sequence_bounded(const unsigned int *p,unsigned int by
   if(n>words-at)return 0;
   switch(id) {
   case 0x1001:
-   /* SC8180X VP9 reports the coded dimensions with port zero. */
-   if ((seen & 1) || (p[at] != 2 && !(vp9 && !p[at])) ||
+   /* SC8180X VPx reports the coded dimensions with port zero. */
+   if ((seen & 1) || (p[at] != 2 && !(vpx && !p[at])) ||
        !p[at+1] || p[at+1] > sc_next_align(f->width,64) ||
        !p[at+2] || p[at+2] > sc_next_align(f->height,64))
     return 0;
@@ -246,7 +256,7 @@ static inline int sc_next_sequence_bounded(const unsigned int *p,unsigned int by
     * The allocated queue sizes come from GET BUFFER_REQUIREMENTS.
     */
    if ((seen & 16) || !p[at] || p[at] > 24 || p[at+1] > 24 ||
-       (!p[at+2] && !(vp9 && id == 0x100300b)) || p[at+2] > 24 ||
+       (!p[at+2] && !(vpx && id == 0x100300b)) || p[at+2] > 24 ||
        p[at+3] > reorder)
     return 0;
    seen|=16;break;
@@ -326,7 +336,7 @@ static inline int sc_async_command(const unsigned int *p,unsigned int bytes,cons
  }
  if(bytes!=60 || p[1]!=0x211004)return sc_next_command(p,bytes,f,output,internal,count);
  if(p[3] || p[5]>1 || (p[5] ? (p[4] || p[10] || p[11]) : (!p[4] || p[11]!=p[4])))return 0;
- if (p[5] && f->codec == SC_NEXT_VP9)
+ if (p[5] && sc_codec_is_vpx(f->codec))
   return p[0] == bytes && p[2] && !p[6] && !p[7] && !p[8] && !p[9] &&
          p[12] == SC_FRAME_EOS_DUMMY_ADDR && !p[13] && !p[14];
  memcpy(copy,p,sizeof(copy));copy[3]=copy[4]=copy[5]=copy[11]=0;

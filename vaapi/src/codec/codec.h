@@ -17,6 +17,9 @@ struct vpu_codec_access_unit {
 	const uint8_t *data;
 	size_t size;
 	int random_access;
+	/* Non-display reference frame (e.g. VP8 invisible altref, show_frame=0)
+	 * that updates decoder DPB state without producing a visible output. */
+	int non_display;
 	/* Set when this access unit carries a new coded-video sequence
 	 * (parameter-set content changed).  The scheduler uses it to restart
 	 * the stateful firmware session even when no client reset is visible. */

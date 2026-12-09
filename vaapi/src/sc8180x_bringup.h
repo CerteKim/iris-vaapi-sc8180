@@ -32,6 +32,33 @@ static inline int vpu_sc8180x_present(void)
 {
  const char *mode=vpu_sc8180x_mode();return mode && !strcmp(mode,"4");
 }
+/* Isolated QA build for privileged imports and kernel-owned exports. */
+static inline int vpu_sc_output2_export(void)
+{
+    const char *value = getenv("VPU_TEST_BOOK_S_OUTPUT2_EXPORT");
+
+    return value && !strcmp(value, "1");
+}
+static inline int vpu_sc_output2_test(unsigned int w, unsigned int h)
+{
+    const char *value = getenv("VPU_TEST_BOOK_S_OUTPUT2");
+    return vpu_sc8180x_present() && w == 3840 && h == 2160 &&
+           (vpu_sc_output2_export() || (value && !strcmp(value, "1")));
+}
+
+static inline int vpu_sc_output2_gles(void)
+{
+    const char *value = getenv("VPU_TEST_BOOK_S_OUTPUT2_GLES");
+    return vpu_sc_output2_export() && value && !strcmp(value, "1");
+}
+
+static inline int vpu_sc_output2_gpu(unsigned int w, unsigned int h)
+{
+    const char *value = getenv("VPU_TEST_BOOK_S_OUTPUT2_GPU");
+    return vpu_sc_output2_test(w, h) &&
+           (vpu_sc_output2_export() || (value && !strcmp(value, "1")));
+}
+
 static inline unsigned int vpu_sc8180x_max_width(void)
 {
 #ifdef VPU_BOOK_S

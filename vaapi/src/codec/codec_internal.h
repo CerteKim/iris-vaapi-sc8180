@@ -36,9 +36,12 @@ struct vpu_codec_ops {
 
 extern const struct vpu_codec_ops vpu_h264_codec_ops;
 extern const struct vpu_codec_ops vpu_hevc_codec_ops;
+extern const struct vpu_codec_ops vpu_vp8_codec_ops;
 extern const struct vpu_codec_ops vpu_vp9_codec_ops;
 
 int vpu_codec_has_start_code(const uint8_t *data, size_t size);
+size_t vpu_codec_find_start_code(const uint8_t *data, size_t size,
+				 size_t from, int *prefix_out);
 int vpu_codec_append(uint8_t **buffer, size_t *length, size_t *capacity,
 		      const void *data, size_t size, int annex_b);
 

@@ -6,6 +6,8 @@
  * operating on struct vpu_drv_data from vaapi_internal.h. */
 
 #include "vaapi_internal.h"
+#include "gles_copy.h"
+#include "sc8180x_bringup.h"
 #include <va/va_dricommon.h>
 
 const VAEntrypoint vpu_entrypoints[VPU_NUM_ENTRYPOINTS] = {
@@ -253,6 +255,8 @@ __vaDriverInit_1_0(VADriverContextP ctx, int major_version, int minor_version)
 		if (!dd)
 			return VA_STATUS_ERROR_ALLOCATION_FAILED;
 		dd->render_fd = ctx->drm_state ? ((struct drm_state *)ctx->drm_state)->fd : -1;
+		if (vpu_sc_output2_gles())
+			vpu_gles_copy_prepare(dd->render_fd);
 		dd->platform = vpu_platform_create(NULL, NULL);
 		if (!dd->platform) {
 			free(dd);

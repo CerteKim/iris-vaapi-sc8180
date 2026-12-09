@@ -177,6 +177,16 @@ struct iris_core {
 	struct platform_inst_fw_cap		inst_fw_caps_enc[INST_FW_CAP_MAX];
 };
 
+static inline bool iris_sc8180x_has_vp8(const struct iris_core *core)
+{
+	return core->sc8180x_test_vpx == 8 || core->sc8180x_test_vpx == 10;
+}
+
+static inline bool iris_sc8180x_has_vp9(const struct iris_core *core)
+{
+	return core->sc8180x_test_vpx == 9 || core->sc8180x_test_vpx == 10;
+}
+
 int iris_core_init(struct iris_core *core);
 void iris_core_deinit(struct iris_core *core);
 int iris_core_recover(struct iris_core *core);

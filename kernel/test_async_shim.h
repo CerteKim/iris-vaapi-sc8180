@@ -28,6 +28,7 @@ static unsigned long jiffies;
 #define msecs_to_jiffies(x) (x)
 #define time_after_eq(a,b) ((long)((a)-(b))>=0)
 #define system_wq NULL
+#define system_unbound_wq NULL
 static void mod_delayed_work(void *q,struct delayed_work *w,unsigned long delay){(void)q;w->pending=true;w->when=jiffies+delay;}
 static void cancel_delayed_work_sync(struct delayed_work *w){w->pending=false;}
 struct vb2_buffer {unsigned num_planes;struct {unsigned data_offset;} planes[1];u64 timestamp;unsigned size,payload;void *data;};

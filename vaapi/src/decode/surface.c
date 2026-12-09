@@ -5,12 +5,16 @@
  * Surfaces belong to the VA display, not to a decode context, so they outlive
  * the engine that decoded into them and may be recycled across seeks. */
 
+#define _GNU_SOURCE
+
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -79,34 +83,72 @@ dma_buf_cpu_sync(int fd, uint64_t flags)
 	return ret;
 }
 
+static void
+fill_black_span(uint8_t *map, size_t luma_size, size_t off, size_t len,
+		unsigned int fourcc)
+{
+	if (off < luma_size) {
+		size_t y_len = luma_size - off;
+
+		if (y_len > len)
+			y_len = len;
+		if (fourcc == VPU_PIXEL_FORMAT_P010) {
+			uint8_t *p = map + off;
+			size_t i = 0;
+
+			if (((uintptr_t)p & 7) == 0) {
+				uint64_t *q = (uint64_t *)p;
+				size_t n64 = y_len / 8;
+
+				for (; i < n64; i++)
+					q[i] = 0x1000100010001000ULL;
+				i *= 8;
+			}
+			for (; i + 1 < y_len; i += 2) {
+				uint16_t v = 64U << 6;
+
+				memcpy(p + i, &v, 2);
+			}
+		} else {
+			memset(map + off, 16, y_len);
+		}
+		off += y_len;
+		len -= y_len;
+	}
+	if (len) {
+		if (fourcc == VPU_PIXEL_FORMAT_P010) {
+			uint8_t *p = map + off;
+			size_t i = 0;
+
+			if (((uintptr_t)p & 7) == 0) {
+				uint64_t *q = (uint64_t *)p;
+				size_t n64 = len / 8;
+
+				for (; i < n64; i++)
+					q[i] = 0x8000800080008000ULL;
+				i *= 8;
+			}
+			for (; i + 1 < len; i += 2) {
+				uint16_t v = 512U << 6;
+
+				memcpy(p + i, &v, 2);
+			}
+		} else {
+			memset(map + off, 128, len);
+		}
+	}
+}
+
+static int
+surface_fill_black_parallel(struct vpu_surfaces *surfs, int fd, void *map,
+			    unsigned int pitch, unsigned int height,
+			    unsigned int fourcc);
+
 static int
 surface_fill_black(int fd, void *map, unsigned int pitch,
 		   unsigned int height, unsigned int fourcc)
 {
-	size_t luma_size = (size_t)pitch * ALIGN_TO(height, 32);
-	size_t total_size = luma_size * 3 / 2;
-	int sync_started;
-
-	sync_started = dma_buf_cpu_sync(fd,
-		DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0;
- if(vpu_sc8180x_present() && !sync_started)return -errno;
-	if (fourcc == VPU_PIXEL_FORMAT_P010) {
-		uint16_t *pixels = map;
-		size_t i;
-
-		/* P010 stores limited-range 10-bit components in the high bits. */
-		for (i = 0; i < luma_size / sizeof(*pixels); i++)
-			pixels[i] = 64U << 6;
-		for (; i < total_size / sizeof(*pixels); i++)
-			pixels[i] = 512U << 6;
-	} else {
-		/* Limited-range NV12 black: Y=16, neutral interleaved UV=128. */
-		memset(map, 16, luma_size);
-		memset((uint8_t *)map + luma_size, 128, total_size - luma_size);
-	}
-	if (sync_started && dma_buf_cpu_sync(fd,
-			DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE)<0 && vpu_sc8180x_present())return -errno;
- return 0;
+	return surface_fill_black_parallel(NULL, fd, map, pitch, height, fourcc);
 }
 
 unsigned int
@@ -127,6 +169,7 @@ surface_cancel_write(struct vpu_platform_session *session, struct vpu_surface *s
  if(s->write_started && dma_buf_cpu_sync(s->bfd,DMA_BUF_SYNC_END|DMA_BUF_SYNC_WRITE)<0)
   ret=-errno;
  s->write_started=0;
+ s->present_gpu_write=0;
  if(s->fence_token) {
   terminal=vpu_platform_session_cancel_surface_fence(session,s->fence_token);
   if(!terminal)s->fence_token=0;
@@ -141,7 +184,8 @@ surface_cancel_write(struct vpu_platform_session *session, struct vpu_surface *s
 static _Atomic uint64_t present_token;
 
 int
-surface_begin_present_write(struct vpu_platform_session *session, struct vpu_surface *s)
+surface_begin_present_write(struct vpu_platform_session *session,
+			    struct vpu_surface *s, int gpu_write)
 {
 	uint64_t previous, token;
 	int ret;
@@ -159,12 +203,17 @@ surface_begin_present_write(struct vpu_platform_session *session, struct vpu_sur
 	} while (!atomic_compare_exchange_weak_explicit(&present_token, &previous, token,
 						       memory_order_relaxed, memory_order_relaxed));
 
-	/* START waits implicit writers. Publish our fence after that wait. */
-	if (dma_buf_cpu_sync(s->bfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) < 0) {
-		s->present_write_failed = 1;
-		return -errno;
+	/* The kernel attaches our fence while snapshotting previous readers
+	 * and waits those dependencies before returning. Device writes use
+	 * that same fence without entering a CPU cache transaction. */
+	if (!gpu_write) {
+		if (dma_buf_cpu_sync(s->bfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) < 0) {
+			s->present_write_failed = 1;
+			return -errno;
+		}
+		s->write_started = 1;
 	}
-	s->write_started = 1;
+	s->present_gpu_write = gpu_write;
 	ret = vpu_platform_session_attach_surface_fence(session, s->bfd, token);
 	if (ret) {
 		DBG("[surf] present fence attach failed token=%llu ret=%d\n",
@@ -181,16 +230,26 @@ surface_finish_write(struct vpu_platform_session *session, struct vpu_surface *s
 {
 	int ret = 0;
 
- if(vpu_sc8180x_present()) {
-  if(s->present_write_failed || !s->write_started || !s->fence_token)return -EIO;
-  if(dma_buf_cpu_sync(s->bfd,DMA_BUF_SYNC_END|DMA_BUF_SYNC_WRITE)<0) {
-   ret=-errno;surface_cancel_write(session,s);return ret;
-  }
-  s->write_started=0;
-  ret=vpu_platform_session_signal_surface_fence(session,s->fence_token);
-  if(ret){surface_cancel_write(session,s);return ret;}
-  s->fence_token=0;return 0;
- }
+	if (vpu_sc8180x_present()) {
+		if (s->present_write_failed || !s->fence_token ||
+		    (!s->write_started && !s->present_gpu_write))
+			return -EIO;
+		if (s->write_started &&
+		    dma_buf_cpu_sync(s->bfd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) < 0) {
+			ret = -errno;
+			surface_cancel_write(session, s);
+			return ret;
+		}
+		s->write_started = 0;
+		s->present_gpu_write = 0;
+		ret = vpu_platform_session_signal_surface_fence(session, s->fence_token);
+		if (ret) {
+			surface_cancel_write(session, s);
+			return ret;
+		}
+		s->fence_token = 0;
+		return 0;
+	}
 	if (s->write_started &&
 	    dma_buf_cpu_sync(s->bfd,
 			     DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) < 0)
@@ -322,9 +381,406 @@ find_surface(struct vpu_decode_ctx *ctx, VASurfaceID id)
 	return surfs_find(ctx->surfs, id);
 }
 
+/* Firmware may leave OUTPUT2 padding undefined. Preserve the byte layout
+ * produced by the regular CAPTURE path, including zeroed padding. */
+enum { VPU_COPY_MAX_WORKERS = 3, VPU_COPY_CHUNK_ROWS = 32 };
+
+struct vpu_copy_pool {
+	pthread_mutex_t dispatch_mu;
+	pthread_mutex_t mu;
+	pthread_cond_t cv_start, cv_done;
+	pthread_t th[VPU_COPY_MAX_WORKERS];
+	uint64_t cpu_mask;
+	int nworkers;
+	int gen;
+	int done_cnt;
+	int stop;
+	int fill_mode;
+	uint8_t *dst_y, *dst_uv;
+	const uint8_t *src_y, *src_uv;
+	unsigned int pitch, y_rows, uv_rows;
+	unsigned int fill_fourcc;
+	size_t fill_luma_size, fill_total_size;
+	_Atomic unsigned int next_row;
+};
+
+static void
+copy_pool_run_chunks(struct vpu_copy_pool *p)
+{
+	if (p->fill_mode) {
+		size_t chunk = (size_t)VPU_COPY_CHUNK_ROWS * p->pitch;
+		unsigned int total_chunks = (unsigned int)((p->fill_total_size + chunk - 1) / chunk);
+
+		for (;;) {
+			unsigned int idx = atomic_fetch_add_explicit(&p->next_row, 1, memory_order_relaxed);
+			size_t off, len;
+
+			if (idx >= total_chunks)
+				break;
+			off = (size_t)idx * chunk;
+			len = p->fill_total_size - off;
+			if (len > chunk)
+				len = chunk;
+			fill_black_span(p->dst_y, p->fill_luma_size, off, len, p->fill_fourcc);
+		}
+		return;
+	}
+	unsigned int total_rows = p->y_rows + p->uv_rows;
+
+	for (;;) {
+		unsigned int r = atomic_fetch_add_explicit(&p->next_row,
+					VPU_COPY_CHUNK_ROWS, memory_order_relaxed);
+		unsigned int end;
+
+		if (r >= total_rows)
+			break;
+		end = r + VPU_COPY_CHUNK_ROWS;
+		if (end > total_rows)
+			end = total_rows;
+		if (r < p->y_rows) {
+			unsigned int y_end = end < p->y_rows ? end : p->y_rows;
+			size_t off = (size_t)r * p->pitch;
+			size_t len = (size_t)(y_end - r) * p->pitch;
+
+			memcpy(p->dst_y + off, p->src_y + off, len);
+		}
+		if (end > p->y_rows) {
+			unsigned int uv_start = r > p->y_rows ? r - p->y_rows : 0;
+			unsigned int uv_end = end - p->y_rows;
+			size_t off = (size_t)uv_start * p->pitch;
+			size_t len = (size_t)(uv_end - uv_start) * p->pitch;
+
+			memcpy(p->dst_uv + off, p->src_uv + off, len);
+		}
+	}
+}
+
+static void
+apply_cpu_mask(uint64_t mask)
+{
+	cpu_set_t cs;
+
+	if (!mask)
+		return;
+	CPU_ZERO(&cs);
+	for (unsigned int cpu = 0; cpu < 64; cpu++) {
+		if (mask & (1ULL << cpu))
+			CPU_SET(cpu, &cs);
+	}
+	(void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+}
+
+static unsigned int
+popcount64(uint64_t x)
+{
+	unsigned int n = 0;
+
+	while (x) {
+		x &= x - 1;
+		n++;
+	}
+	return n;
+}
+
+static int
+read_sysfs_u64(const char *path, uint64_t *out)
+{
+	char buf[32];
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+	char *end;
+
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = '\0';
+	*out = strtoull(buf, &end, 10);
+	return end != buf ? 0 : -1;
+}
+
+static void
+detect_cpu_clusters(struct vpu_surfaces *t)
+{
+	const char *env;
+	uint64_t scores[64] = {0};
+	uint64_t max_score = 0, min_score = UINT64_MAX;
+	unsigned int found = 0;
+
+	if (!t)
+		return;
+	env = getenv("VPU_CPU_AFFINITY");
+	if (env && !strcmp(env, "0"))
+		return;
+	for (unsigned int cpu = 0; cpu < 64; cpu++) {
+		char path[96];
+		uint64_t val = 0;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%u/cpu_capacity", cpu);
+		if (read_sysfs_u64(path, &val) != 0 || !val) {
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
+				 cpu);
+			if (read_sysfs_u64(path, &val) != 0 || !val)
+				continue;
+		}
+		scores[cpu] = val;
+		if (val > max_score)
+			max_score = val;
+		if (val < min_score)
+			min_score = val;
+		found++;
+	}
+	if (found < 2 || max_score <= min_score)
+		return;
+	uint64_t threshold = max_score * 3 / 4;
+
+	for (unsigned int cpu = 0; cpu < 64; cpu++) {
+		if (!scores[cpu])
+			continue;
+		if (scores[cpu] >= threshold)
+			t->big_cpu_mask |= 1ULL << cpu;
+		else
+			t->little_cpu_mask |= 1ULL << cpu;
+	}
+}
+
+static void *
+copy_pool_worker(void *arg)
+{
+	struct vpu_copy_pool *p = arg;
+	int my_gen = 0;
+
+	apply_cpu_mask(p->cpu_mask);
+	for (;;) {
+		pthread_mutex_lock(&p->mu);
+		while (!p->stop && p->gen == my_gen)
+			pthread_cond_wait(&p->cv_start, &p->mu);
+		if (p->stop) {
+			pthread_mutex_unlock(&p->mu);
+			return NULL;
+		}
+		my_gen = p->gen;
+		pthread_mutex_unlock(&p->mu);
+
+		copy_pool_run_chunks(p);
+
+		pthread_mutex_lock(&p->mu);
+		p->done_cnt++;
+		if (p->done_cnt == p->nworkers)
+			pthread_cond_signal(&p->cv_done);
+		pthread_mutex_unlock(&p->mu);
+	}
+}
+
+static unsigned int
+copy_pool_thread_count(const struct vpu_surfaces *t)
+{
+	const char *env = getenv("VPU_COPY_THREADS");
+
+	if (env && *env) {
+		char *end;
+		unsigned long val = strtoul(env, &end, 10);
+
+		if (!*end && val >= 1 && val <= VPU_COPY_MAX_WORKERS + 1)
+			return (unsigned int)val;
+	}
+	if (t && popcount64(t->big_cpu_mask) >= 4)
+		return 4;
+	return 3;
+}
+
+static struct vpu_copy_pool *
+copy_pool_get(struct vpu_surfaces *t)
+{
+	struct vpu_copy_pool *p;
+	unsigned int total_threads;
+	int nw;
+
+	if (!t)
+		return NULL;
+	pthread_mutex_lock(&t->owner_mutex);
+	if (t->copy_pool || t->copy_pool_tried) {
+		p = t->copy_pool;
+		pthread_mutex_unlock(&t->owner_mutex);
+		return p;
+	}
+	t->copy_pool_tried = 1;
+	total_threads = copy_pool_thread_count(t);
+	if (total_threads <= 1) {
+		pthread_mutex_unlock(&t->owner_mutex);
+		return NULL;
+	}
+	p = calloc(1, sizeof(*p));
+	if (!p) {
+		pthread_mutex_unlock(&t->owner_mutex);
+		return NULL;
+	}
+	p->cpu_mask = t->big_cpu_mask;
+	pthread_mutex_init(&p->dispatch_mu, NULL);
+	pthread_mutex_init(&p->mu, NULL);
+	pthread_cond_init(&p->cv_start, NULL);
+	pthread_cond_init(&p->cv_done, NULL);
+	nw = (int)total_threads - 1;
+	for (int i = 0; i < nw; i++) {
+		if (pthread_create(&p->th[i], NULL, copy_pool_worker, p) == 0)
+			p->nworkers++;
+	}
+	if (!p->nworkers) {
+		pthread_cond_destroy(&p->cv_done);
+		pthread_cond_destroy(&p->cv_start);
+		pthread_mutex_destroy(&p->mu);
+		pthread_mutex_destroy(&p->dispatch_mu);
+		free(p);
+		p = NULL;
+	}
+	t->copy_pool = p;
+	pthread_mutex_unlock(&t->owner_mutex);
+	return p;
+}
+
+static void
+copy_pool_destroy(struct vpu_copy_pool *p)
+{
+	if (!p)
+		return;
+	pthread_mutex_lock(&p->mu);
+	p->stop = 1;
+	pthread_cond_broadcast(&p->cv_start);
+	pthread_mutex_unlock(&p->mu);
+	for (int i = 0; i < p->nworkers; i++)
+		pthread_join(p->th[i], NULL);
+	pthread_cond_destroy(&p->cv_done);
+	pthread_cond_destroy(&p->cv_start);
+	pthread_mutex_destroy(&p->mu);
+	pthread_mutex_destroy(&p->dispatch_mu);
+	free(p);
+}
+
+void
+surfaces_copy_pool_destroy(struct vpu_surfaces *t)
+{
+	if (!t || !t->copy_pool)
+		return;
+	copy_pool_destroy(t->copy_pool);
+	t->copy_pool = NULL;
+}
+
+static void
+copy_output2_both_planes(struct vpu_surfaces *surfs,
+			 uint8_t *dst_y, size_t y_cap,
+			 uint8_t *dst_uv, size_t uv_cap,
+			 unsigned int pitch,
+			 const uint8_t *src_y, const uint8_t *src_uv,
+			 unsigned int rows)
+{
+	unsigned int uv_rows = (rows + 1) / 2;
+	struct vpu_copy_pool *p = (size_t)pitch * rows >= 4u * 1024u * 1024u ?
+		copy_pool_get(surfs) : NULL;
+
+	if (p && pthread_mutex_trylock(&p->dispatch_mu) == 0) {
+		p->fill_mode = 0;
+		p->dst_y = dst_y;
+		p->dst_uv = dst_uv;
+		p->src_y = src_y;
+		p->src_uv = src_uv;
+		p->pitch = pitch;
+		p->y_rows = rows;
+		p->uv_rows = uv_rows;
+		atomic_store_explicit(&p->next_row, 0, memory_order_relaxed);
+		pthread_mutex_lock(&p->mu);
+		p->done_cnt = 0;
+		p->gen++;
+		pthread_cond_broadcast(&p->cv_start);
+		pthread_mutex_unlock(&p->mu);
+
+		int cur_cpu = sched_getcpu();
+		if (!p->cpu_mask || p->nworkers < 3 || cur_cpu < 0 ||
+		    cur_cpu >= 64 || (p->cpu_mask & (1ULL << cur_cpu)))
+			copy_pool_run_chunks(p);
+
+		pthread_mutex_lock(&p->mu);
+		while (p->done_cnt < p->nworkers)
+			pthread_cond_wait(&p->cv_done, &p->mu);
+		pthread_mutex_unlock(&p->mu);
+		pthread_mutex_unlock(&p->dispatch_mu);
+	} else {
+		memcpy(dst_y, src_y, (size_t)pitch * rows);
+		memcpy(dst_uv, src_uv, (size_t)pitch * uv_rows);
+	}
+	memset(dst_y + (size_t)pitch * rows, 0, y_cap - (size_t)pitch * rows);
+	memset(dst_uv + (size_t)pitch * uv_rows, 0, uv_cap - (size_t)pitch * uv_rows);
+}
+
+static int
+surface_fill_black_parallel(struct vpu_surfaces *surfs, int fd, void *map,
+			    unsigned int pitch, unsigned int height,
+			    unsigned int fourcc)
+{
+	size_t luma_size = (size_t)pitch * ALIGN_TO(height, 32);
+	size_t total_size = luma_size * 3 / 2;
+	int sync_started;
+	struct vpu_copy_pool *p;
+
+	sync_started = dma_buf_cpu_sync(fd,
+		DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0;
+	if (vpu_sc8180x_present() && !sync_started)
+		return -errno;
+	p = (surfs && total_size >= 4u * 1024u * 1024u) ? copy_pool_get(surfs) : NULL;
+	if (p && pthread_mutex_trylock(&p->dispatch_mu) == 0) {
+		p->fill_mode = 1;
+		p->dst_y = map;
+		p->pitch = pitch;
+		p->fill_fourcc = fourcc;
+		p->fill_luma_size = luma_size;
+		p->fill_total_size = total_size;
+		atomic_store_explicit(&p->next_row, 0, memory_order_relaxed);
+		pthread_mutex_lock(&p->mu);
+		p->done_cnt = 0;
+		p->gen++;
+		pthread_cond_broadcast(&p->cv_start);
+		pthread_mutex_unlock(&p->mu);
+
+		int cur_cpu = sched_getcpu();
+		if (!p->cpu_mask || p->nworkers < 3 || cur_cpu < 0 ||
+		    cur_cpu >= 64 || (p->cpu_mask & (1ULL << cur_cpu)))
+			copy_pool_run_chunks(p);
+
+		pthread_mutex_lock(&p->mu);
+		while (p->done_cnt < p->nworkers)
+			pthread_cond_wait(&p->cv_done, &p->mu);
+		pthread_mutex_unlock(&p->mu);
+		pthread_mutex_unlock(&p->dispatch_mu);
+	} else {
+		fill_black_span(map, luma_size, 0, total_size, fourcc);
+	}
+	if (sync_started && dma_buf_cpu_sync(fd,
+			DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) < 0 &&
+	    vpu_sc8180x_present())
+		return -errno;
+	return 0;
+}
+
+static void copy_output2_plane(uint8_t *dst, size_t capacity, unsigned int pitch,
+			      const uint8_t *src, unsigned int src_pitch, unsigned int width, unsigned int rows)
+{
+	if (pitch == src_pitch && width == pitch) {
+		memcpy(dst, src, (size_t)pitch * rows);
+	} else {
+		for (unsigned int row = 0; row < rows; row++) {
+			memcpy(dst + (size_t)row * pitch, src + (size_t)row * src_pitch, width);
+			memset(dst + (size_t)row * pitch + width, 0, pitch - width);
+		}
+	}
+	memset(dst + (size_t)pitch * rows, 0, capacity - (size_t)pitch * rows);
+}
+
 int
 surface_copy(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
-	     const void *src, size_t size)
+	     const void *src, size_t size, bool cpu_output2)
 {
 	int sync_started = s->write_started;
 	int ret = 0;
@@ -336,13 +792,26 @@ surface_copy(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 
  if(vpu_sc8180x_present() && (!src || s->present_write_failed || !s->write_started || !s->fence_token))return -EIO;
 	vpu_platform_session_capture_layout(ctx->session, &pitch, &width, &height);
-	rectangular = pitch != dst_pitch || ALIGN_TO(height, 32) != ALIGN_TO(s->sh, 32);
-	if (rectangular && (!src || s->sw > width || s->sh > height ||
+	/* Firmware-owned storage has undefined padding. Do not expose it
+	 * through the stable VA backing, even when both strides match. */
+	rectangular = pitch != dst_pitch || ALIGN_TO(height, 32) != ALIGN_TO(s->sh, 32) ||
+		      (ctx->codec == VPU_CODEC_VP9 && s->fourcc == VPU_PIXEL_FORMAT_NV12 &&
+		       vpu_sc_output2_test(ctx->width, ctx->height));
+	unsigned int src_scanlines = ALIGN_TO(height, 32);
+	unsigned int sample_bytes = s->fourcc == VPU_PIXEL_FORMAT_P010 ? 2 : 1;
+
+	if (cpu_output2 && (!src || (s->fourcc != VPU_PIXEL_FORMAT_NV12 && s->fourcc != VPU_PIXEL_FORMAT_P010) ||
+	    !width || !height || pitch < width * sample_bytes || row_bytes > dst_pitch ||
+	    !s->sw || s->sw > width || !s->sh || s->sh > height ||
+	    size < (size_t)pitch * src_scanlines * 3 / 2 ||
+	    (size_t)dst_pitch * ALIGN_TO(s->sh, 32) * 3 / 2 > s->bsize))
+		return -EINVAL;
+	if (!cpu_output2 && rectangular && (!src || s->sw > width || s->sh > height ||
 	    row_bytes > pitch || row_bytes > dst_pitch ||
 	    (size_t)pitch * ALIGN_TO(height, 32) * 3 / 2 > size ||
 	    (size_t)dst_pitch * ALIGN_TO(s->sh, 32) * 3 / 2 > s->bsize))
 		return -EINVAL;
-	if (!rectangular && size > s->bsize)
+	if (!cpu_output2 && !rectangular && size > s->bsize)
 		return -E2BIG;
 	/* The backing is imported by Chrome's GPU process while this process
 	 * updates it through an mmap.  DMA_BUF_IOCTL_SYNC supplies the required
@@ -359,7 +828,25 @@ surface_copy(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 	}
 
 	start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
-	if (rectangular) {
+	if (cpu_output2) {
+		size_t y_size = (size_t)dst_pitch * ALIGN_TO(s->sh, 32);
+		size_t src_y_size = (size_t)pitch * src_scanlines;
+		unsigned int rows = s->sh < height ? s->sh : height;
+
+		if (dst_pitch == pitch && row_bytes == dst_pitch) {
+			copy_output2_both_planes(ctx->surfs, s->bmap, y_size,
+						 (uint8_t *)s->bmap + y_size,
+						 s->bsize - y_size, dst_pitch,
+						 src,
+						 (const uint8_t *)src + src_y_size,
+						 rows);
+		} else {
+			copy_output2_plane(s->bmap, y_size, dst_pitch, src, pitch, row_bytes, rows);
+			copy_output2_plane((uint8_t *)s->bmap + y_size, s->bsize - y_size,
+					   dst_pitch, (const uint8_t *)src + src_y_size,
+					   pitch, row_bytes, (rows + 1) / 2);
+		}
+	} else if (rectangular) {
 		const uint8_t *in = src;
 		uint8_t *out = s->bmap;
 
@@ -373,7 +860,7 @@ surface_copy(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 		memcpy(s->bmap, src, size);
 	}
 	s->initialized = 1;
-	s->own_layout = rectangular;
+	s->own_layout = cpu_output2 || rectangular;
 	if (ctx->stats_enabled) {
 		ctx->stats_copy_ns += vpu_monotonic_ns() - start;
 		ctx->stats_copy_bytes += size;
@@ -526,6 +1013,238 @@ static int msm_surface_alloc(int fd, unsigned int size)
 	return prime.fd;
 }
 
+enum {
+	VPU_PREWARM_WORKERS = 2,
+	VPU_PREWARM_SPARES = 4,
+	VPU_PREWARM_IDLE_SEC = 15,
+};
+
+struct vpu_prewarm_entry {
+	int fd;
+	void *map;
+	unsigned int size, pitch, aligned_h, fourcc;
+};
+
+struct vpu_prewarm {
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	pthread_t th[VPU_PREWARM_WORKERS];
+	int nworkers;
+	uint64_t cpu_mask;
+	int render_fd;
+	int stop;
+	int active;
+	unsigned int gen;
+	unsigned int inflight;
+	unsigned int want_size, want_pitch, want_aligned_h, want_fourcc;
+	unsigned int count;
+	unsigned int hits, misses;
+	struct timespec idle_deadline;
+	struct vpu_prewarm_entry spares[VPU_PREWARM_SPARES];
+};
+
+static void
+prewarm_clear_locked(struct vpu_prewarm *pw)
+{
+	for (unsigned int i = 0; i < pw->count; i++) {
+		munmap(pw->spares[i].map, pw->spares[i].size);
+		close(pw->spares[i].fd);
+	}
+	pw->count = 0;
+}
+
+static void *
+prewarm_worker(void *arg)
+{
+	struct vpu_prewarm *pw = arg;
+
+	apply_cpu_mask(pw->cpu_mask);
+	pthread_mutex_lock(&pw->mu);
+	while (!pw->stop) {
+		if (pw->active && pw->want_size &&
+		    pw->count + pw->inflight < VPU_PREWARM_SPARES) {
+			unsigned int gen = pw->gen;
+			unsigned int sz = pw->want_size;
+			unsigned int pitch = pw->want_pitch;
+			unsigned int ah = pw->want_aligned_h;
+			unsigned int fourcc = pw->want_fourcc;
+			int rfd = pw->render_fd;
+			int bfd;
+			void *map;
+
+			pw->inflight++;
+			pthread_mutex_unlock(&pw->mu);
+			bfd = msm_surface_alloc(rfd, sz);
+			if (bfd < 0) {
+				pthread_mutex_lock(&pw->mu);
+				pw->inflight--;
+				pw->active = 0;
+				continue;
+			}
+			map = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, bfd, 0);
+			if (map == MAP_FAILED) {
+				close(bfd);
+				pthread_mutex_lock(&pw->mu);
+				pw->inflight--;
+				pw->active = 0;
+				continue;
+			}
+			if (surface_fill_black(bfd, map, pitch, ah, fourcc) != 0) {
+				munmap(map, sz);
+				close(bfd);
+				pthread_mutex_lock(&pw->mu);
+				pw->inflight--;
+				pw->active = 0;
+				continue;
+			}
+			pthread_mutex_lock(&pw->mu);
+			pw->inflight--;
+			if (!pw->stop && pw->active && pw->gen == gen &&
+			    pw->count < VPU_PREWARM_SPARES) {
+				struct vpu_prewarm_entry *e = &pw->spares[pw->count++];
+
+				e->fd = bfd;
+				e->map = map;
+				e->size = sz;
+				e->pitch = pitch;
+				e->aligned_h = ah;
+				e->fourcc = fourcc;
+			} else {
+				munmap(map, sz);
+				close(bfd);
+			}
+			continue;
+		}
+		if (pw->count > 0) {
+			struct timespec deadline = pw->idle_deadline;
+
+			if (pthread_cond_timedwait(&pw->cv, &pw->mu, &deadline) == ETIMEDOUT) {
+				struct timespec now;
+
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				if (now.tv_sec > pw->idle_deadline.tv_sec ||
+				    (now.tv_sec == pw->idle_deadline.tv_sec &&
+				     now.tv_nsec >= pw->idle_deadline.tv_nsec)) {
+					prewarm_clear_locked(pw);
+					pw->active = 0;
+				}
+			}
+		} else {
+			pthread_cond_wait(&pw->cv, &pw->mu);
+		}
+	}
+	pthread_mutex_unlock(&pw->mu);
+	return NULL;
+}
+
+static struct vpu_prewarm *
+prewarm_get(struct vpu_surfaces *t)
+{
+	const char *env;
+	pthread_condattr_t ca;
+	struct vpu_prewarm *pw;
+	int dup_fd;
+
+	if (!t || t->render_fd < 0)
+		return NULL;
+	if (t->prewarm || t->prewarm_tried)
+		return t->prewarm;
+	t->prewarm_tried = 1;
+	env = getenv("VPU_PREWARM_SURFACES");
+	if (env && !strcmp(env, "0"))
+		return NULL;
+	dup_fd = fcntl(t->render_fd, F_DUPFD_CLOEXEC, 0);
+	if (dup_fd < 0)
+		return NULL;
+	pw = calloc(1, sizeof(*pw));
+	if (!pw) {
+		close(dup_fd);
+		return NULL;
+	}
+	pw->render_fd = dup_fd;
+	pw->cpu_mask = t->little_cpu_mask;
+	pthread_mutex_init(&pw->mu, NULL);
+	pthread_condattr_init(&ca);
+	pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+	pthread_cond_init(&pw->cv, &ca);
+	pthread_condattr_destroy(&ca);
+	for (int i = 0; i < VPU_PREWARM_WORKERS; i++) {
+		if (pthread_create(&pw->th[i], NULL, prewarm_worker, pw) == 0)
+			pw->nworkers++;
+	}
+	if (!pw->nworkers) {
+		pthread_cond_destroy(&pw->cv);
+		pthread_mutex_destroy(&pw->mu);
+		close(dup_fd);
+		free(pw);
+		return NULL;
+	}
+	t->prewarm = pw;
+	return pw;
+}
+
+static void
+prewarm_destroy(struct vpu_surfaces *t)
+{
+	struct vpu_prewarm *pw;
+
+	if (!t || !t->prewarm)
+		return;
+	pw = t->prewarm;
+	t->prewarm = NULL;
+	pthread_mutex_lock(&pw->mu);
+	pw->stop = 1;
+	pthread_cond_broadcast(&pw->cv);
+	pthread_mutex_unlock(&pw->mu);
+	for (int i = 0; i < pw->nworkers; i++)
+		pthread_join(pw->th[i], NULL);
+	prewarm_clear_locked(pw);
+	if (getenv("VPU_VAAPI_STATS"))
+		fprintf(stderr, "[vpu-prewarm] hits=%u misses=%u\n",
+			pw->hits, pw->misses);
+	pthread_cond_destroy(&pw->cv);
+	pthread_mutex_destroy(&pw->mu);
+	close(pw->render_fd);
+	free(pw);
+}
+
+static int
+prewarm_take(struct vpu_surfaces *t, unsigned int size, unsigned int pitch,
+	     unsigned int aligned_h, unsigned int fourcc, int *fd_out, void **map_out)
+{
+	struct vpu_prewarm *pw = prewarm_get(t);
+	int hit = 0;
+
+	if (!pw)
+		return 0;
+	pthread_mutex_lock(&pw->mu);
+	if (pw->want_size != size || pw->want_pitch != pitch ||
+	    pw->want_aligned_h != aligned_h || pw->want_fourcc != fourcc) {
+		prewarm_clear_locked(pw);
+		pw->gen++;
+		pw->want_size = size;
+		pw->want_pitch = pitch;
+		pw->want_aligned_h = aligned_h;
+		pw->want_fourcc = fourcc;
+	}
+	if (pw->count > 0) {
+		struct vpu_prewarm_entry e = pw->spares[--pw->count];
+
+		*fd_out = e.fd;
+		*map_out = e.map;
+		hit = 1;
+		pw->hits++;
+	} else {
+		pw->misses++;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &pw->idle_deadline);
+	pw->idle_deadline.tv_sec += VPU_PREWARM_IDLE_SEC;
+	pw->active = (t->n + 1 < VPU_MAX_SURFACES - 2);
+	pthread_cond_broadcast(&pw->cv);
+	pthread_mutex_unlock(&pw->mu);
+	return hit;
+}
+
 void vpu_surfaces_set_render_fd(struct vpu_surfaces *t, int fd)
 {
 	if (t) t->render_fd = fd;
@@ -540,6 +1259,7 @@ vpu_surfaces_create(void)
   t->render_fd=-1;pthread_mutexattr_init(&attr);
   pthread_mutexattr_settype(&attr,PTHREAD_MUTEX_RECURSIVE);
   pthread_mutex_init(&t->owner_mutex,&attr);pthread_mutexattr_destroy(&attr);
+  detect_cpu_clusters(t);
  }
 
 	if (t && !vpu_sc8180x_present() && getenv("VPU_VULKAN_COPY"))
@@ -561,9 +1281,10 @@ vpu_surfaces_destroy(struct vpu_surfaces *t)
 			pthread_mutex_lock(&s->owner->mutex);
 		if (s->owner)
 			(void)finish_vk_surface(s->owner, s->id, 1);
-		if (s->owner)
-			vpu_vk_copy_forget(s->owner->vk_copy,
-					    s->backing_serial);
+		if (s->owner) {
+			vpu_vk_copy_forget(s->owner->vk_copy, s->backing_serial);
+			vpu_gles_copy_forget(s->owner->gles_copy, s->backing_serial);
+		}
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
 			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));
@@ -572,6 +1293,8 @@ vpu_surfaces_destroy(struct vpu_surfaces *t)
 		if (s->owner)
 			pthread_mutex_unlock(&s->owner->mutex);
 	}
+	prewarm_destroy(t);
+	surfaces_copy_pool_destroy(t);
 	vpu_vk_copy_destroy(t->vk_copy);
  pthread_mutex_destroy(&t->owner_mutex);
 	free(t);
@@ -582,9 +1305,9 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 		 unsigned int width, unsigned int height, unsigned int fourcc)
 {
 	struct vpu_surface *s;
-	unsigned int size;
-	int heap, bfd;
-	void *map;
+	unsigned int size, pitch = surface_pitch(width, fourcc), aligned_h = ALIGN_TO(height, 32);
+	int heap, bfd = -1, prewarmed = 0;
+	void *map = MAP_FAILED;
 
 	if (!t || t->n >= VPU_MAX_SURFACES)
 		return -1;
@@ -595,7 +1318,7 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 	 * node is root-only, which keeps local tests and CPU readback working.
 	 * Size with the negotiated linear NV12/P010 layout (128-byte
 	 * NV12 stride, 256-byte P010 stride, 32-aligned luma height). */
-	size = surface_pitch(width, fourcc) * ALIGN_TO(height, 32) * 3 / 2;
+	size = pitch * aligned_h * 3 / 2;
 	/* V4L2's NV12 allocation includes final page padding (e.g. VGA).
 	 * Retain that capacity in the stable PRIME backing as well. */
 	if (vpu_sc8180x_flexible())
@@ -608,8 +1331,13 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 		close(heap);
 	} else {
 		if (vpu_sc8180x_bringup()) {
-			bfd = msm_surface_alloc(t->render_fd, size);
-			DBG("[surf] MSM PRIME backing fd=%d size=%u\n", bfd, size);
+			if (size >= 5u * 1024u * 1024u &&
+			    prewarm_take(t, size, pitch, aligned_h, fourcc, &bfd, &map)) {
+				prewarmed = 1;
+			} else {
+				bfd = msm_surface_alloc(t->render_fd, size);
+			}
+			DBG("[surf] MSM PRIME backing fd=%d size=%u prewarm=%d\n", bfd, size, prewarmed);
 		} else {
 		fprintf(stderr, "[surf] dma_heap unavailable (%s); "
 			"using memfd backing (not GPU-importable)\n",
@@ -621,11 +1349,13 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 		perror("[surf] alloc backing");
 		return -1;
 	}
-	map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, bfd, 0);
-	if (map == MAP_FAILED) {
-		perror("[surf] mmap");
-		close(bfd);
-		return -1;
+	if (!prewarmed) {
+		map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, bfd, 0);
+		if (map == MAP_FAILED) {
+			perror("[surf] mmap");
+			close(bfd);
+			return -1;
+		}
 	}
 
 	s = &t->s[t->n++];
@@ -639,7 +1369,7 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 	s->decoded = 0;
 	s->queued = 0;
 	s->exported = 0;
-	s->initialized = 0;
+	s->initialized = prewarmed;
 	s->write_started = 0;
 	s->fence_token = 0;
 	s->generation = 0;
@@ -676,9 +1406,10 @@ vpu_surfaces_free(struct vpu_surfaces *t, VASurfaceID id)
 			pthread_mutex_lock(&s->owner->mutex);
 		if (s->owner)
 			(void)finish_vk_surface(s->owner, s->id, 1);
-		if (s->owner)
-			vpu_vk_copy_forget(s->owner->vk_copy,
-					    s->backing_serial);
+		if (s->owner) {
+			vpu_vk_copy_forget(s->owner->vk_copy, s->backing_serial);
+			vpu_gles_copy_forget(s->owner->gles_copy, s->backing_serial);
+		}
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
 			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));
@@ -724,18 +1455,18 @@ surface_layout(const struct vpu_surface *s, unsigned int *pitch,
 }
 
 static int
-surface_initialize(struct vpu_surface *s)
+surface_initialize(struct vpu_surfaces *t, struct vpu_surface *s)
 {
 	unsigned int pitch, width, height;
 
 	if (s->initialized)
 		return 0;
 	surface_layout(s, &pitch, &width, &height);
-	int ret=surface_fill_black(s->bfd, s->bmap, pitch, height, s->fourcc);
- if(ret)
-  return ret;
- s->initialized = 1;
- return 0;
+	int ret = surface_fill_black_parallel(t, s->bfd, s->bmap, pitch, height, s->fourcc);
+	if (ret)
+		return ret;
+	s->initialized = 1;
+	return 0;
 }
 
 int
@@ -823,7 +1554,7 @@ vpu_surfaces_export(struct vpu_surfaces *t, VASurfaceID id, int *fd,
 	/* VA surface contents are not observable until export/derive/get-image.
 	 * Keep decode-only pools lazy so allocating dozens of 4K P010 surfaces
 	 * does not write gigabytes of neutral-black pixels that no client reads. */
-	if(surface_initialize(s))return -EIO;
+	if(surface_initialize(t, s))return -EIO;
 	surface_layout(s, &p, &w, &h);
 	/* vaExportSurfaceHandle transfers ownership of every returned object
 	 * fd to the caller.  Keep the driver's backing fd private: Chrome
@@ -856,7 +1587,7 @@ surfaces_buffer(struct vpu_surfaces *t, VASurfaceID id, void **mem,
 	if (!s)
 		return -1;
 	if (initialize)
-		if(surface_initialize(s))return -EIO;
+		if(surface_initialize(t, s))return -EIO;
 	surface_layout(s, &p, &w, &h);
 	*mem = s->bmap;
 	*pitch = p;

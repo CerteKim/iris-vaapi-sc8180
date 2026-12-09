@@ -238,6 +238,23 @@ fail:
 	return NULL;
 }
 
+int
+vpu_vk_copy_is_turnip(const struct vpu_vk_copy *copy)
+{
+	VkPhysicalDeviceDriverProperties driver = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+	};
+	VkPhysicalDeviceProperties2 props = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+		.pNext = &driver,
+	};
+
+	if (!copy)
+		return 0;
+	vkGetPhysicalDeviceProperties2(copy->physical, &props);
+	return driver.driverID == VK_DRIVER_ID_MESA_TURNIP;
+}
+
 static int
 choose_memory_type(struct vpu_vk_copy *copy, uint32_t bits)
 {
@@ -350,7 +367,8 @@ static int
 vpu_vk_copy_submit_locked(struct vpu_vk_copy *copy,
 			uint64_t src_key, int src_fd, size_t src_size,
 			uint64_t dst_key, int dst_fd, size_t dst_size,
-			size_t size, struct vpu_vk_job **job_out)
+			const VkBufferCopy *regions, uint32_t count,
+			struct vpu_vk_job **job_out)
 {
 	VkCommandBufferBeginInfo begin = {
 		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -358,7 +376,6 @@ vpu_vk_copy_submit_locked(struct vpu_vk_copy *copy,
 	};
 	VkBufferMemoryBarrier acquire[2];
 	VkBufferMemoryBarrier release[2];
-	VkBufferCopy region = { .size = size };
 	VkSubmitInfo submit = {
 		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
 		.commandBufferCount = 1,
@@ -367,8 +384,17 @@ vpu_vk_copy_submit_locked(struct vpu_vk_copy *copy,
 	struct vpu_vk_job *job = NULL;
 	VkResult result;
 
-	if (!copy || !job_out || !size || size > src_size || size > dst_size)
+	if (!job_out || !count)
 		return -EINVAL;
+	for (uint32_t i = 0; i < count; i++) {
+		const VkBufferCopy *region = &regions[i];
+
+		if (!region->size || region->srcOffset > src_size ||
+		    region->dstOffset > dst_size ||
+		    region->size > src_size - region->srcOffset ||
+		    region->size > dst_size - region->dstOffset)
+			return -EINVAL;
+	}
 	for (unsigned int i = 0; i < VPU_VK_MAX_JOBS; i++) {
 		if (!__atomic_load_n(&copy->jobs[i].in_use,
 				     __ATOMIC_ACQUIRE)) {
@@ -414,7 +440,7 @@ vpu_vk_copy_submit_locked(struct vpu_vk_copy *copy,
 	vkCmdPipelineBarrier(job->command,
 		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 0, NULL, 2, acquire, 0, NULL);
-	vkCmdCopyBuffer(job->command, src->buffer, dst->buffer, 1, &region);
+	vkCmdCopyBuffer(job->command, src->buffer, dst->buffer, count, regions);
 	vkCmdPipelineBarrier(job->command,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 		0, 0, NULL, 2, release, 0, NULL);
@@ -435,14 +461,15 @@ vpu_vk_copy_submit(struct vpu_vk_copy *copy,
 			uint64_t dst_key, int dst_fd, size_t dst_size,
 			size_t size, struct vpu_vk_job **job_out)
 {
+	const VkBufferCopy region = { .size = size };
 	int ret;
 
 	if (!copy)
 		return -EINVAL;
 	pthread_mutex_lock(&copy->mutex);
 	ret = vpu_vk_copy_submit_locked(copy, src_key, src_fd, src_size,
-					 dst_key, dst_fd, dst_size, size,
-					 job_out);
+					 dst_key, dst_fd, dst_size,
+					 &region, 1, job_out);
 	pthread_mutex_unlock(&copy->mutex);
 	return ret;
 }
@@ -523,6 +550,42 @@ vpu_vk_copy_dmabuf(struct vpu_vk_copy *copy,
 	return ret == 1 ? 0 : ret;
 }
 
+int
+vpu_vk_copy_nv12_2160p(struct vpu_vk_copy *copy,
+			uint64_t src_key, int src_fd, size_t src_size,
+			uint64_t dst_key, int dst_fd, size_t dst_size)
+{
+	static const VkBufferCopy regions[] = {
+		{ .size = 3840u * 2160u },
+		{ .srcOffset = 3840u * 2176u, .dstOffset = 3840u * 2176u,
+		  .size = 3840u * 1080u },
+	};
+	struct vpu_vk_job *job;
+	int ret;
+
+	if (!copy)
+		return -EINVAL;
+	pthread_mutex_lock(&copy->mutex);
+	ret = vpu_vk_copy_submit_locked(copy, src_key, src_fd, src_size,
+					dst_key, dst_fd, dst_size, regions, 2, &job);
+	pthread_mutex_unlock(&copy->mutex);
+	if (ret)
+		return ret;
+
+	/* Keep the firmware slot leased through completion. On device error,
+	 * drain before teardown frees the imports. */
+	do {
+		ret = vpu_vk_copy_job_wait(copy, job, UINT64_MAX);
+	} while (!ret);
+	if (ret < 0) {
+		pthread_mutex_lock(&copy->mutex);
+		(void)vkDeviceWaitIdle(copy->device);
+		pthread_mutex_unlock(&copy->mutex);
+	}
+	vpu_vk_copy_job_release(job);
+	return ret == 1 ? 0 : ret;
+}
+
 void
 vpu_vk_copy_destroy(struct vpu_vk_copy *copy)
 {
@@ -552,6 +615,20 @@ vpu_vk_copy_destroy(struct vpu_vk_copy *copy)
 }
 
 #else
+
+int
+vpu_vk_copy_is_turnip(const struct vpu_vk_copy *copy)
+{
+	return 0;
+}
+
+int
+vpu_vk_copy_nv12_2160p(struct vpu_vk_copy *copy,
+			uint64_t src_key, int src_fd, size_t src_size,
+			uint64_t dst_key, int dst_fd, size_t dst_size)
+{
+	return -ENOTSUP;
+}
 
 struct vpu_vk_copy *
 vpu_vk_copy_create(void)

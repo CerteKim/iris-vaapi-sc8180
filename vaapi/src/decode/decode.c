@@ -165,13 +165,10 @@ vpu_decode_destroy(struct vpu_decode_ctx *ctx)
 	 * copy path after enough seeks/navigations. */
 	forget_vk_capture_buffers(ctx);
 	if (ctx->stats_enabled) {
+		fprintf(stderr, "[gpu-submit] submissions=%u\n", ctx->gpu_submissions);
 		double copy_sec = ctx->stats_copy_ns / 1e9;
 		double vk_copy_sec = ctx->stats_vk_copy_ns / 1e9;
 
-		fprintf(stderr,
-			"[vpu-timing] present-begin=%.3fs ready-poll=%.3fs ready-wait=%llu/%.3fs\n",
-			ctx->stats_present_begin_ns / 1e9, ctx->stats_ready_poll_ns / 1e9,
-			(unsigned long long)ctx->stats_ready_waits, ctx->stats_ready_wait_ns / 1e9);
 		fprintf(stderr,
 			"[vpu-stats] capture=%llu copied=%llu vk-copy=%llu fallback=%llu direct=%llu copy=%.3fs %.1fGiB/s vk-copy=%.3fs %.1fGiB/s sync=%.3fs rewrite=%llu/%.1fMiB %.3fs end=%llu %.3fs h264-wait=%llu/%.3fs async=%llu\n",
 			(unsigned long long)ctx->stats_capture_frames,
@@ -207,6 +204,11 @@ vpu_decode_destroy(struct vpu_decode_ctx *ctx)
 	vpu_codec_destroy(ctx->codec_adapter);
 	vpu_platform_session_destroy(ctx->session);
 	pthread_mutex_destroy(&ctx->mutex);
+	if (ctx->output2_gpu) {
+		fprintf(stderr, "[vpu-output2] source_imports=%u\n", ctx->output2_vk_sources);
+		vpu_vk_copy_destroy(ctx->vk_copy);
+		vpu_gles_copy_return(ctx->gles_copy);
+	}
 	free(ctx);
 }
 
@@ -228,7 +230,8 @@ void
 vpu_decode_set_surfaces(struct vpu_decode_ctx *ctx, struct vpu_surfaces *t)
 {
 	ctx->surfs = t;
-	ctx->vk_copy = vpu_sc8180x_present() ? NULL : (t ? t->vk_copy : NULL);
+	if (!ctx->output2_gpu)
+		ctx->vk_copy = vpu_sc8180x_present() ? NULL : (t ? t->vk_copy : NULL);
 }
 
 int
@@ -445,7 +448,8 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 	/* Copy the decoded frame into the surface's stable DMA-heap backing so
 	 * buffers exported before decoding stay valid, then recycle the
 	 * firmware buffer. */
-	if (frame->bytesused > s->bsize && ctx->codec != VPU_CODEC_VP9) {
+	if (frame->bytesused > s->bsize && ctx->codec != VPU_CODEC_VP9 &&
+	    ctx->codec != VPU_CODEC_VP8) {
 		fprintf(stderr,
 			"[copy] WARNING frame %u bytes > backing %u; "
 			"dropping surface %u\n",
@@ -458,7 +462,7 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 		int copy_ret;
 
 		vpu_platform_session_capture_layout(ctx->session, &pitch, &width, &height);
-		if (pitch != surface_pitch(s->sw, s->fourcc) ||
+		if (frame->cpu_output2 || pitch != surface_pitch(s->sw, s->fourcc) ||
 		    ALIGN_TO(height, 32) != ALIGN_TO(s->sh, 32))
 			copy_ret = -ENOTSUP; /* Copy the visible rectangle on the CPU. */
 		else
@@ -466,9 +470,14 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 
 		if (copy_ret == 0)
 			return id;
+		if (copy_ret < 0 && frame->output2_slot_id) {
+			surface_cancel_write(ctx->session, s);
+			ctx->fatal_error = copy_ret;
+			return copy_ret;
+		}
 		if (copy_ret < 0)
 			copy_ret = surface_copy(ctx, s, frame->mem,
-						frame->bytesused);
+						frame->bytesused, frame->cpu_output2);
 		else
 			copy_ret = 0;
 
@@ -485,7 +494,7 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 		surface_finish_write(ctx->session, s);
 	}
 	{
-		int ret = vpu_platform_session_requeue_index(ctx->session, frame->index);
+		int ret = vpu_platform_session_requeue_frame(ctx->session, frame);
 
 		if (ret)
 			return ret;
@@ -509,10 +518,12 @@ vpu_decode_begin_impl(struct vpu_decode_ctx *ctx, VASurfaceID target)
 		return ctx->fatal_error;
 	if (!s)
 		return -EINVAL;
- if(vpu_sc8180x_present() && (s->present_write_failed || s->write_started || s->fence_token || (s->queued && !s->decoded)))return -EBUSY;
 	/* Never recycle a target while an earlier GPU copy still writes it. */
 	if (finish_vk_surface(ctx, target, 1) < 0)
 		return -EIO;
+	if (vpu_sc8180x_present() && (s->present_write_failed || s->write_started ||
+	    s->fence_token || (s->queued && !s->decoded)))
+		return -EBUSY;
 	/* Chrome creates its VAContext before it asks for the first surface.  The
 	 * opt-in pool preallocation has happened by the first BeginPicture, so bind
 	 * the deferred fixed ring here, before V4L2 is opened. */
@@ -708,6 +719,22 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
 			 * keep its target ring entry and pending fence; the pair
 			 * is one firmware frame. */
 			ts = ctx->field_ts;
+		} else if (codec_unit.non_display) {
+			/* Non-display reference frame (VP8 show_frame=0 altref):
+			 * feed the VPU with a unique timestamp so DPB state
+			 * updates without expecting a display CAPTURE buffer. */
+			ts = (ctx->seq + 1000) * 1000000000ULL;
+			struct vpu_surface *qt = find_surface(ctx,
+							       ctx->current_target);
+			if (qt) {
+				if (vpu_sc8180x_reorder())
+					pthread_mutex_lock(&ctx->surfs->owner_mutex);
+				qt->queued = 0;
+				qt->decoded = 1;
+				qt->owner = ctx;
+				if (vpu_sc8180x_reorder())
+					pthread_mutex_unlock(&ctx->surfs->owner_mutex);
+			}
 		} else {
 			ts = (ctx->seq + 1000) * 1000000000ULL;
 			ctx->last_target = ctx->current_target;
@@ -723,11 +750,12 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
                     qt->owner = ctx;
                     if(vpu_sc8180x_reorder())pthread_mutex_unlock(&ctx->surfs->owner_mutex);
 					if (vpu_sc8180x_present()) {
-      uint64_t begin = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
-
-      ret=surface_begin_present_write(ctx->session,qt);
-      if(ctx->stats_enabled)
-       ctx->stats_present_begin_ns += vpu_monotonic_ns() - begin;
+      if (ctx->output2_gpu && ctx->gles_copy && vpu_gles_submit_enabled()) {
+       ret = finish_vk_surface(ctx, qt->id, 1);
+       if (!ret)
+        qt->present_gpu_write = 1;
+      } else
+       ret=surface_begin_present_write(ctx->session,qt,ctx->output2_gpu);
       if(ret)return ret;
      } else if (ctx->direct_capture ||
 					    (ctx->vk_copy && !ctx->vk_copy_failed))
@@ -925,21 +953,18 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
 			target->exported && !first_field;
 		int forced_wait = vpu_sc8180x_present() || (!vpu_sc8180x_reorder() && ((ctx->codec == VPU_CODEC_H264 && ctx->force_h264_sync_end) || vpu_sc8180x_flexible()));
 
-		if (exported_wait || forced_wait) {
+		if (!codec_unit.non_display && (exported_wait || forced_wait)) {
 			uint64_t wait_start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
 
 			DBG("[end] waiting exported target=%u codec=0x%x\n",
 			    ctx->current_target, ctx->codec);
+			ctx->end_wait = 1;
 			ret = wait_surface_ready(ctx, ctx->current_target, 100);
-			if (ctx->stats_enabled) {
-				uint64_t elapsed = vpu_monotonic_ns() - wait_start;
-
-				ctx->stats_ready_wait_ns += elapsed;
-				ctx->stats_ready_waits++;
-				if (ctx->codec == VPU_CODEC_H264) {
-					ctx->stats_h264_wait_ns += elapsed;
-					ctx->stats_h264_waits++;
-				}
+			ctx->end_wait = 0;
+			if (ctx->stats_enabled &&
+			    ctx->codec == VPU_CODEC_H264) {
+				ctx->stats_h264_wait_ns += vpu_monotonic_ns() - wait_start;
+				ctx->stats_h264_waits++;
 			}
 			if (ret) {
 				DBG("[end] target=%u readiness wait failed: %d\n",
@@ -1010,6 +1035,11 @@ vpu_decode_sync_impl(struct vpu_decode_ctx *ctx, VASurfaceID id)
 		return -EINVAL;
 	if (ctx->fatal_error)
 		return ctx->fatal_error;
+	if (ctx->submitted.pending && ctx->submitted.id == id) {
+		int ret = finish_vk_surface(ctx, id, 1);
+		if (ret)
+			return ret;
+	}
 	if (!s->queued)
 		return 0;
 
