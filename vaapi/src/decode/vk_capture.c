@@ -173,6 +173,42 @@ surface_vk_submit(struct vpu_decode_ctx *ctx, struct vpu_surface *s,
 	 * reliably observe reservation fences attached after that import, so
 	 * finish the GPU copy before returning a dequeued exported surface.  The
 	 * decode-only path below remains fully asynchronous. */
+	if (frame->ubwc_output) {
+		uint64_t start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
+		unsigned int dst_pitch = surface_pitch(s->sw, s->fourcc);
+		unsigned int dst_uv_off = dst_pitch * ALIGN_TO(s->sh, 32);
+		unsigned int copy_w = s->sw <= frame->width ? s->sw : frame->width;
+		unsigned int copy_h = s->sh <= frame->height ? s->sh : frame->height;
+
+		if (!ctx->vk_copy || !vpu_vk_copy_ubwc_nv12_supported(ctx->vk_copy) ||
+		    s->fourcc != VPU_PIXEL_FORMAT_NV12 || !s->present_gpu_write ||
+		    copy_w < 2 || copy_h < 2) {
+			fprintf(stderr, "vpu-vaapi: UBWC layout %ux%u, VA %ux%u format=%#x gpu=%d\n",
+				frame->width, frame->height, s->sw, s->sh,
+				s->fourcc, s->present_gpu_write);
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = vpu_vk_copy_ubwc_nv12(ctx->vk_copy,
+					    ctx->vk_capture_keys[key_index], source_fd,
+					    frame->width, frame->height,
+					    s->backing_serial, s->bfd,
+					    s->sw, s->sh, dst_pitch, dst_uv_off,
+					    copy_w, copy_h);
+		if (!ret)
+			ret = surface_finish_write(ctx->session, s);
+		if (!ret) {
+			s->initialized = 1;
+			s->own_layout = 1;
+			if (ctx->stats_enabled) {
+				ctx->stats_vk_copy_ns += vpu_monotonic_ns() - start;
+				ctx->stats_vk_copy_bytes += (size_t)copy_w * copy_h * 3 / 2;
+				ctx->stats_vk_copy_frames++;
+			}
+			completed = 1;
+		}
+		goto out;
+	}
 	if (output2) {
 		uint64_t start = ctx->stats_enabled ? vpu_monotonic_ns() : 0;
 
@@ -287,7 +323,8 @@ out:
 	close(source_fd);
 	if (ret) {
 		if (output2) {
-			fprintf(stderr, "vpu-vaapi: OUTPUT2 GPU transfer failed: %s\n",
+			fprintf(stderr, "vpu-vaapi: %s GPU transfer failed: %s\n",
+				frame->ubwc_output ? "UBWC" : "OUTPUT2",
 				strerror(-ret));
 			return ret;
 		}

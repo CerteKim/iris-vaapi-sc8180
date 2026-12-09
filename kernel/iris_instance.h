@@ -101,6 +101,7 @@ struct iris_inst {
  struct dma_buf *sc_import_output2[SC_IMPORT_COUNT];
  bool sc_output2_handoff;
  bool sc_output2_export;
+ bool sc_ubwc_output;
  struct sc_decode_format sc_format;
 	struct list_head		list;
 	struct iris_core		*core;

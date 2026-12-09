@@ -21,6 +21,7 @@ struct iris_sc_output2_handoff {
 #define IRIS_SC_OUTPUT2_ACQUIRE 2
 #define IRIS_SC_OUTPUT2_RETURN 3
 #define IRIS_SC_OUTPUT2_ENABLE_EXPORT 4
+#define IRIS_SC_OUTPUT2_ENABLE_UBWC 5
 #define VIDIOC_IRIS_SC_OUTPUT2_HANDOFF \
 	_IOWR('V', BASE_VIDIOC_PRIVATE + 2, struct iris_sc_output2_handoff)
 struct iris_sc_output2_export_fd {

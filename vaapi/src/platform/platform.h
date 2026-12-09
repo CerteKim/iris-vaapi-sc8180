@@ -29,6 +29,7 @@ struct vpu_decoded_frame {
 	uint64_t timestamp;
 	uint64_t capture_generation;
 	bool cpu_output2;
+	bool ubwc_output;
 	unsigned int output2_slot_id; /* leased slot + 1, or zero */
 };
 
@@ -60,6 +61,9 @@ int vpu_platform_session_open(struct vpu_platform_session *session,
 			       enum vpu_codec_id codec,
 			       enum vpu_pixel_format format);
 void vpu_platform_session_close(struct vpu_platform_session *session);
+void vpu_platform_session_set_ubwc(struct vpu_platform_session *session,
+				   bool allow);
+bool vpu_platform_session_ubwc_output(const struct vpu_platform_session *session);
 
 int vpu_platform_session_set_capture_dmabufs(struct vpu_platform_session *session,
 				    const int *fds, const size_t *sizes,

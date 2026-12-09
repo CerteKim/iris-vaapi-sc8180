@@ -64,6 +64,20 @@ static inline unsigned int sc_format_linear_bytes(const struct sc_decode_format 
 {
  return f->stride * (f->scanlines + f->height / 2);
 }
+static inline unsigned int sc_format_ubwc_bytes(const struct sc_decode_format *f)
+{
+ unsigned int y_stride = sc_next_align(f->width, 128);
+ unsigned int y_sclines = sc_next_align(f->height, 32);
+ unsigned int y_ms = sc_next_align((f->width + 31) / 32, 64);
+ unsigned int y_mh = sc_next_align((f->height + 7) / 8, 16);
+ unsigned int uv_stride = sc_next_align(f->width, 128);
+ unsigned int uv_sclines = sc_next_align((f->height + 1) / 2, 32);
+ unsigned int uv_ms = sc_next_align(((f->width + 1) / 2 + 15) / 16, 64);
+ unsigned int uv_mh = sc_next_align(((f->height + 1) / 2 + 7) / 8, 16);
+
+ return sc_next_align(y_ms * y_mh, 4096) + sc_next_align(y_stride * y_sclines, 4096) +
+        sc_next_align(uv_ms * uv_mh, 4096) + sc_next_align(uv_stride * uv_sclines, 4096);
+}
 
 static inline int sc_format_init_depth(struct sc_decode_format *f, unsigned int w,
 				       unsigned int h, unsigned int codec,
@@ -117,11 +131,24 @@ static inline int sc_next_requirements(const struct sc_decode_format *f,const un
  if ((f->codec == SC_NEXT_HEVC || f->codec == SC_NEXT_VP9) &&
      f->bit_depth == 10 && sc_format_above_1080p(f))
   limit = SC_HEVC_MAIN10_2160P_SESSION_BYTES;
- if (!f->capture_size || output[1]<sc_format_linear_bytes(f)) return -EPROTO;
- for(i=0;i<2;i++) {
-  if(!output[i] || output[i]>SC_NEXT_MAX_ALLOCATION || !count[i] || count[i]>24) return -EPROTO;
-  if(output[i]>(limit-total)/count[i]) return -E2BIG;
-  total+=output[i]*count[i];
+ if (!f->capture_size) return -EPROTO;
+ if (f->bit_depth == 8 && !output[1] && !count[1]) {
+  unsigned int alloc_cnt = count[0] + 4u;
+  if (alloc_cnt < 6u) alloc_cnt = 6u;
+  if (alloc_cnt > 24u) alloc_cnt = 24u;
+  if (output[0] < sc_format_ubwc_bytes(f) || output[0] > SC_NEXT_MAX_ALLOCATION ||
+      !count[0] || count[0] > 24)
+   return -EPROTO;
+  if (output[0] > (limit - total) / alloc_cnt)
+   return -E2BIG;
+  total += output[0] * alloc_cnt;
+ } else {
+  if (output[1] < sc_format_linear_bytes(f)) return -EPROTO;
+  for(i=0;i<2;i++) {
+   if(!output[i] || output[i]>SC_NEXT_MAX_ALLOCATION || !count[i] || count[i]>24) return -EPROTO;
+   if(output[i]>(limit-total)/count[i]) return -E2BIG;
+   total+=output[i]*count[i];
+  }
  }
  for(i=0;i<5;i++) {
   if(!internal[i])continue;
@@ -144,7 +171,7 @@ static inline int sc_next_parse_requirements(const unsigned int *p,unsigned int 
    /* This is an advisory worst-case input size. Each compressed packet
     * still carries its own bounded4MiB allocation and actual filled_len. */
    if(size>SC_NEXT_MAX_ALLOCATION || p[at+3]>4)return -EOPNOTSUPP;
-  } else if(type==2 || type==3) {output[type-2]=size;count[type-2]=p[at+3];}
+  } else if(type==2 || type==3) {output[type-2]=size;count[type-2]=size?p[at+3]:0;}
   else if(type>=4 && type<=8) {
    if(size && p[at+3]>1)return -EOPNOTSUPP;
    internal[type-4]=size;
@@ -283,6 +310,17 @@ static inline int sc_next_output_bounded(const unsigned int *p,unsigned int byte
  if(p[8]==flags)return 0;
  return p[8]==(flags|8u)?-EBADMSG:-EPROTO;
 }
+static inline int sc_next_output_ubwc(const unsigned int *p,unsigned int bytes,unsigned int sid,unsigned int address,unsigned int allocation,const struct sc_decode_format *f,unsigned int allow_b)
+{
+ unsigned int flags;
+ if(bytes<100 || bytes>128 || bytes%4 || p[0]!=bytes || p[1]!=0x221008 || !sid || p[2]!=sid || p[3]!=0 || p[4] || p[5] ||
+    p[12]!=allocation || !p[13] || p[13]>allocation || p[14] ||
+    p[15]<f->width || p[15]>sc_next_align(f->width,64) || p[16]<f->height || p[16]>sc_next_align(f->height,64) || p[17] || p[18] ||
+    (p[22]!=1 && p[22]!=2 && p[22]!=8 && !(allow_b && p[22]==4)) || p[23]!=address || p[24])return -EPROTO;
+ flags=p[22]==1 || p[22]==8?0x20u:0;
+ if(p[8]==flags)return 0;
+ return p[8]==(flags|8u)?-EBADMSG:-EPROTO;
+}
 static inline int sc_next_sequence(const unsigned int *p,unsigned int bytes,unsigned int sid,struct sc_decode_format *f)
 {return sc_next_sequence_bounded(p,bytes,sid,f,0);}
 static inline int sc_next_output(const unsigned int *p,unsigned int bytes,unsigned int sid,unsigned int address,unsigned int allocation,const struct sc_decode_format *f)
@@ -299,20 +337,22 @@ static inline int sc_next_command(const unsigned int *p,unsigned int bytes,const
  }
  if(bytes==44 && p[1]==0x211005) {
   type=p[3];return type<2 && p[5]==output[type] && !p[4] && !p[6] && !p[9] && !p[10] &&
-   (type ? ((p[7]&31u)<count[1] && p[7]/32u<=4096) : (p[7]>=32 && p[7]-32<count[0])) && sc_next_dma_range(p[8],p[5],SC_NEXT_MAX_ALLOCATION);
+   (type ? ((p[7]&31u)<count[1] && p[7]/32u<=4096) :
+    (!output[1] ? ((p[7]&31u)<count[0] && p[7]/32u<=4096) : (p[7]>=32 && p[7]-32<count[0]))) &&
+   sc_next_dma_range(p[8],p[5],SC_NEXT_MAX_ALLOCATION);
  }
  if(bytes==60 && p[1]==0x211004)return !p[3] && !p[4] && !p[5] && !p[6] && !p[7] && !p[8] && p[9]==SC_NEXT_INPUT_BYTES && p[10] && p[10]<=p[9] && !p[11] && !p[13] && !p[14] && sc_next_dma_range(p[12],p[9],SC_NEXT_INPUT_BYTES);
  if(bytes<24 || p[1]!=0x11001 || p[3]!=1)return 0;
  type=p[4];
  if(type==0x2002)return bytes==24 && p[5]==1;
- if(type==0x1001)return bytes==32 && (p[5]==1 || p[5]==3) && p[6]==f->width && p[7]==f->height;
+ if(type==0x1001)return bytes==32 && (p[5]==1 || p[5]==2 || p[5]==3) && p[6]==f->width && p[7]==f->height;
  if(type==0x1003)
   return bytes == 28 &&
          ((p[5] == 2 && p[6] == (f->bit_depth == 10 ?
                                 SC_HFI_FORMAT_TP10_UBWC : SC_HFI_FORMAT_NV12_UBWC)) ||
           (p[5] == 3 && p[6] == (f->bit_depth == 10 ?
                                 SC_HFI_FORMAT_P010 : SC_HFI_FORMAT_NV12)));
- if(type==0x1003001)return bytes==28 && ((p[5]==3 && p[6]==1) || (p[5]==2 && !p[6]));
+ if(type==0x1003001)return bytes==28 && (((p[5]==3 && p[6]==1) || (p[5]==2 && !p[6])) || (f->bit_depth==8 && ((p[5]==2 && p[6]==1) || (p[5]==3 && !p[6]))));
  if(type==0x201001)return bytes==32 && ((p[5]==1 && p[6]==4 && p[7]==4) || (p[5]>=2 && p[5]<=3 && p[6]==count[p[5]-2] && p[7]==p[6]));
  if(type==0x20100c)return bytes==28 && p[5]>=2 && p[5]<=3 && p[6]==output[p[5]-2];
  if(type==0x201002) {
@@ -329,7 +369,7 @@ static inline int sc_async_command(const unsigned int *p,unsigned int bytes,cons
  unsigned int copy[15];
  if(bytes==24 && p[0]==24 && p[1]==0x11001 && p[2] && p[3]==1 && p[4]==0x1203005)
   return sc_codec_uses_decode_order(f->codec) && p[5]==0x1000002;
- if(bytes==44 && p[0]==44 && p[1]==0x211005 && p[3]==1) {
+ if(bytes==44 && p[0]==44 && p[1]==0x211005 && (p[3]==1 || (p[3]==0 && !output[1]))) {
   if(!sc_pool_output_tag_valid(p[7],4))return 0;
   memcpy(copy,p,bytes);copy[7]=sc_pool_output_slot(p[7],4);
   return sc_next_command(copy,bytes,f,output,internal,count);

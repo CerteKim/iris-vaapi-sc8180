@@ -9,7 +9,27 @@ static int sc_async_message(struct sc8180x_boot *b,const u32 *p)
  int ret=-EPROTO;
  if(!sid || p[2]!=sid)return ret;
  if(p[1]==0x21001) {
-  if(b->frame_sequence_seen || !sc_next_sequence_bounded(p,p[0],sid,&b->format,3))return ret;
+  if (b->single_stream_ubwc && p[0] >= 36 && p[3] == 0x1000006) {
+   u32 rel_iova = p[6], rel_tag = p[8];
+   u32 rel_slot = sc_pool_output_slot(rel_tag, SC_POOL_MODE(&b->core));
+   struct sc_pool_buffer *rbuf;
+
+   if (rel_slot >= b->pool_count[0] ||
+       rel_tag != READ_ONCE(b->pool_output_tag[rel_slot]) ||
+       rel_iova != lower_32_bits(b->pool[rel_slot].iova))
+    return -EPROTO;
+   rbuf = &b->pool[rel_slot];
+   rbuf->fw_readonly = false;
+   if (rbuf->user_returned) {
+    rbuf->user_returned = false;
+    if (READ_ONCE(b->session_expected) != HFI_MSG_SESSION_STOP) {
+     b->pool_seen[0] &= ~BIT(rel_slot);
+     return sc_async_requeue_hidden(b, sid, rel_slot);
+    }
+   }
+   return 0;
+  }
+  if(b->frame_sequence_seen || !sc_next_sequence_bounded(p,p[0],sid,&b->format,16))return ret;
   b->frame_sequence_seen=true;b->frame_sequences++;
   complete(&b->frame_sequence_done);return 0;
  }
@@ -62,67 +82,82 @@ static int sc_async_message(struct sc8180x_boot *b,const u32 *p)
   if(!ret && p[6])complete(&b->frame_input_done);
   return ret;
  }
- if(p[1]!=0x221008 || p[0]<100 || p[0]>128 || p[3]!=1 ||
-    !sc_pool_output_tag_valid(p[21],SC_POOL_MODE(&b->core)))return ret;
- slot=sc_pool_output_slot(p[21],SC_POOL_MODE(&b->core));index=SC_POOL_MAX+slot;
- if(slot>=b->pool_count[1] || p[21]!=b->pool_output_tag[slot] ||
-    !b->pool[index].cpu || (b->pool_seen[1]&BIT(slot)))return ret;
- if(!p[13]) {
-  u32 expected_flags = 1;
+ {
+  u32 stream = b->single_stream_ubwc ? 0u : 1u;
+  u32 base = stream ? SC_POOL_MAX : 0u;
+  bool fw_readonly = b->single_stream_ubwc && !!(p[8] & 0x200u);
+  u32 fflags = b->single_stream_ubwc ? (p[8] & ~0x200u) : p[8];
 
-  if (b->format.codec == SC_NEXT_VP8 && !(p[8] & 1) && (p[8] & 0x20000000) && p[7]) {
-   /* Standalone VP8 invisible altref frame (show_frame=0) returned as
-    * an empty DROP_FRAME FBD. Validate address/tag and retire its token. */
-   vp8_drop = true;
-   ret = (p[4] || p[5] || p[6] || p[12] != b->pool[index].size ||
-          p[23] != lower_32_bits(b->pool[index].iova)) ? -EPROTO : 0;
+  if(p[1]!=0x221008 || p[0]<100 || p[0]>128 || p[3]!=stream ||
+     !sc_pool_output_tag_valid(p[21],SC_POOL_MODE(&b->core)))return ret;
+  slot=sc_pool_output_slot(p[21],SC_POOL_MODE(&b->core));index=base+slot;
+  if(slot>=b->pool_count[stream] || p[21]!=b->pool_output_tag[slot] ||
+     !b->pool[index].cpu || (b->pool_seen[stream]&BIT(slot)))return ret;
+  if(!p[13]) {
+   u32 expected_flags = 1;
+
+   if (b->format.codec == SC_NEXT_VP8 && !(fflags & 1) && (fflags & 0x20000000) && p[7]) {
+    vp8_drop = true;
+    ret = (p[4] || p[5] || p[6] || p[12] != b->pool[index].size ||
+           p[23] != lower_32_bits(b->pool[index].iova)) ? -EPROTO : 0;
+   } else {
+    if (sc_codec_is_vpx(b->format.codec) &&
+        (fflags == 0x20000021 || fflags == 0x20000001))
+     expected_flags = fflags;
+    if (b->single_stream_ubwc && (p[8] & 0x200u))
+     expected_flags |= 0x200u;
+    ret = sc_pool_empty_reply_flags(p, p[0], sid, stream, p[21],
+                                    lower_32_bits(b->pool[index].iova),
+                                    b->pool[index].size, 1, expected_flags);
+   }
   } else {
-   /* VPx can return EOS | DROP_FRAME (VP8: 0x20000001, VP9: 0x20000021)
-    * on an empty buffer. */
-   if (sc_codec_is_vpx(b->format.codec) &&
-       (p[8] == 0x20000021 || p[8] == 0x20000001))
-    expected_flags = p[8];
-   ret = sc_pool_empty_reply_flags(p, p[0], sid, 1, p[21],
-                                   lower_32_bits(b->pool[index].iova),
-                                   b->pool[index].size, 1, expected_flags);
+   if(!b->frame_continued || p[6] || !p[7])return ret;
+   memcpy(packet,p,p[0]);packet[8]=fflags & ~1u;
+   if (b->format.codec == SC_NEXT_VP8 && (fflags & 0x20000000)) {
+    vp8_drop = true;
+    packet[8] = 0;
+   } else if (b->format.codec == SC_NEXT_VP9 && fflags == 0x20000400) {
+    hidden_subframe = true;
+    packet[8] = 0;
+   }
+   ret = b->single_stream_ubwc ?
+         sc_next_output_ubwc(packet,p[0],sid,lower_32_bits(b->pool[index].iova),b->pool[index].size,&b->format,1) :
+         sc_next_output_bounded(packet,p[0],sid,lower_32_bits(b->pool[index].iova),b->pool[index].size,&b->format,1);
   }
- } else {
-  if(!b->frame_continued || p[6] || !p[7])return ret;
-  memcpy(packet,p,p[0]);packet[8]&=~1u;
-  /* SC8180X marks non-display VPx frames with DROP_FRAME (0x20000000).
-   * VP9 packs hidden subframes inside a superframe sharing one token,
-   * whereas VP8 invisible altref frames own a standalone input token. */
-  if (b->format.codec == SC_NEXT_VP8 && (p[8] & 0x20000000)) {
-   vp8_drop = true;
-   packet[8] = 0;
-  } else if (b->format.codec == SC_NEXT_VP9 && p[8] == 0x20000400) {
-   hidden_subframe = true;
-   packet[8] = 0;
+  if(ret)return ret;
+  spin_lock_irqsave(&b->pipe_lock,flags);
+  if (hidden_subframe || vp8_drop) {
+   ret = vp8_drop ? sc_pipe_drop_frame(&b->pipe, p[7]) :
+                    sc_pipe_hidden_subframe(&b->pipe, p[7]);
+   if (!ret) {
+    b->pool_verified++;
+    b->session_fill_dones++;
+    if (vp8_drop && b->active_session && b->active_session->sc_output2_handoff)
+     WRITE_ONCE(b->handed_back, b->handed_back + 1);
+    if (fw_readonly) {
+     b->pool[index].fw_readonly = true;
+     b->pool[index].user_returned = true;
+     b->pool_seen[stream] |= BIT(slot);
+    }
+   }
+   spin_unlock_irqrestore(&b->pipe_lock, flags);
+   return (ret || fw_readonly) ? ret : sc_async_requeue_hidden(b, sid, slot);
   }
-  ret=sc_next_output_bounded(packet,p[0],sid,lower_32_bits(b->pool[index].iova),b->pool[index].size,&b->format,1);
- }
- if(ret)return ret;
- spin_lock_irqsave(&b->pipe_lock,flags);
- if (hidden_subframe || vp8_drop) {
-  ret = vp8_drop ? sc_pipe_drop_frame(&b->pipe, p[7]) :
-                   sc_pipe_hidden_subframe(&b->pipe, p[7]);
-  if (!ret) {
-   b->pool_verified++;
-   b->session_fill_dones++;
-   if (vp8_drop && b->active_session && b->active_session->sc_output2_handoff)
-    WRITE_ONCE(b->handed_back, b->handed_back + 1);
+  if(p[13])ret=sc_pipe_output(&b->pipe,p[7],slot,p[22]);
+  if(!ret && (fflags&1))ret=sc_pipe_eos_reply(&b->pipe,0);
+  if(!ret) {
+   b->pool[index].fw_readonly = fw_readonly;
+   b->pool[index].user_returned = false;
+   b->pool_seen[stream]|=BIT(slot);b->pool_verified++;b->session_fill_dones++;
+   if(p[13]){
+    b->frame_outputs++;b->frame_output_seen=true;
+    if (b->single_stream_ubwc)
+     b->pool_user_mask |= BIT(slot);
+   }
+   if(fflags&1){b->eos_fbd_seen=true;b->eos_fbds++;b->eos_output_slot=slot;}
   }
-  spin_unlock_irqrestore(&b->pipe_lock, flags);
-  return ret ? ret : sc_async_requeue_hidden(b, sid, slot);
+  spin_unlock_irqrestore(&b->pipe_lock,flags);
+  return ret;
  }
- if(p[13])ret=sc_pipe_output(&b->pipe,p[7],slot,p[22]);
- if(!ret && (p[8]&1))ret=sc_pipe_eos_reply(&b->pipe,0);
- if(!ret) {
-  b->pool_seen[1]|=BIT(slot);b->pool_verified++;b->session_fill_dones++;
-  if(p[13]){b->frame_outputs++;b->frame_output_seen=true;}
-  if(p[8]&1){b->eos_fbd_seen=true;b->eos_fbds++;b->eos_output_slot=slot;}
- }
- spin_unlock_irqrestore(&b->pipe_lock,flags);
- return ret;
 }
 

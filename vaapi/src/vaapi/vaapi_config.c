@@ -48,14 +48,6 @@ void
 vpu_profile_max_dimensions(VAProfile profile, unsigned int *width,
 			   unsigned int *height)
 {
-	/* SC8180X firmware rejects 4K VP9 Profile 2 with HFI 0x1017
-	 * (UNSUPPORTED_STREAM), which latches session_failed until reboot.
-	 * Cap VP9 Profile 2 at 1080p so 4K HDR VP9 falls back cleanly. */
-	if (vpu_sc8180x_bringup() && profile == VAProfileVP9Profile2) {
-		*width = 1920;
-		*height = 1088;
-		return;
-	}
 	*width = vpu_sc8180x_bringup() ? vpu_sc8180x_max_width() : 4096;
 	*height = vpu_sc8180x_bringup() ? vpu_sc8180x_max_height() : 4096;
 }

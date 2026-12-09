@@ -214,6 +214,20 @@ void vpu_platform_session_close(struct vpu_platform_session *session)
 		session->platform->ops->close(session->private);
 }
 
+void vpu_platform_session_set_ubwc(struct vpu_platform_session *session,
+				   bool allow)
+{
+	if (session && session->platform->ops->set_ubwc)
+		session->platform->ops->set_ubwc(session->private, allow);
+}
+
+bool vpu_platform_session_ubwc_output(const struct vpu_platform_session *session)
+{
+	if (!session || !session->platform->ops->ubwc_output)
+		return false;
+	return session->platform->ops->ubwc_output(session->private);
+}
+
 int vpu_platform_session_set_capture_dmabufs(struct vpu_platform_session *session,
 				    const int *fds, const size_t *sizes,
 				    unsigned int count)

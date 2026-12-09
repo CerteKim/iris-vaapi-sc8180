@@ -14,7 +14,20 @@ struct vpu_vk_job;
  * available. */
 struct vpu_vk_copy *vpu_vk_copy_create(void);
 void vpu_vk_copy_destroy(struct vpu_vk_copy *copy);
+void vpu_vk_copy_shared_prepare(void);
+struct vpu_vk_copy *vpu_vk_copy_shared_get(void);
 int vpu_vk_copy_is_turnip(const struct vpu_vk_copy *copy);
+int vpu_vk_copy_ubwc_nv12_supported(const struct vpu_vk_copy *copy);
+
+/* Decompress a Qualcomm NV12_UBWC DMA-BUF into a linear NV12 DMA-BUF via
+ * Turnip vkCmdCopyImage and wait for completion. */
+int vpu_vk_copy_ubwc_nv12(struct vpu_vk_copy *copy,
+			  uint64_t src_key, int src_fd,
+			  unsigned int src_w, unsigned int src_h,
+			  uint64_t dst_key, int dst_fd,
+			  unsigned int dst_w, unsigned int dst_h,
+			  unsigned int dst_pitch, unsigned int dst_uv_off,
+			  unsigned int copy_w, unsigned int copy_h);
 
 /* Transfer the two visible NV12 ranges for the Book S 3840x2160 layout. */
 int vpu_vk_copy_nv12_2160p(struct vpu_vk_copy *copy,

@@ -230,8 +230,14 @@ void
 vpu_decode_set_surfaces(struct vpu_decode_ctx *ctx, struct vpu_surfaces *t)
 {
 	ctx->surfs = t;
-	if (!ctx->output2_gpu)
-		ctx->vk_copy = vpu_sc8180x_present() ? NULL : (t ? t->vk_copy : NULL);
+	if (!ctx->output2_gpu) {
+		if (vpu_sc8180x_present())
+			ctx->vk_copy = (t && t->vk_copy &&
+					vpu_vk_copy_ubwc_nv12_supported(t->vk_copy)) ?
+				       t->vk_copy : NULL;
+		else
+			ctx->vk_copy = t ? t->vk_copy : NULL;
+	}
 }
 
 int
@@ -448,7 +454,7 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 	/* Copy the decoded frame into the surface's stable DMA-heap backing so
 	 * buffers exported before decoding stay valid, then recycle the
 	 * firmware buffer. */
-	if (frame->bytesused > s->bsize && ctx->codec != VPU_CODEC_VP9 &&
+	if (!frame->ubwc_output && frame->bytesused > s->bsize && ctx->codec != VPU_CODEC_VP9 &&
 	    ctx->codec != VPU_CODEC_VP8) {
 		fprintf(stderr,
 			"[copy] WARNING frame %u bytes > backing %u; "
@@ -462,7 +468,9 @@ assign_frame(struct vpu_decode_ctx *ctx, const struct vpu_decoded_frame *frame)
 		int copy_ret;
 
 		vpu_platform_session_capture_layout(ctx->session, &pitch, &width, &height);
-		if (frame->cpu_output2 || pitch != surface_pitch(s->sw, s->fourcc) ||
+		if (frame->ubwc_output)
+			copy_ret = surface_vk_submit(ctx, s, frame);
+		else if (frame->cpu_output2 || pitch != surface_pitch(s->sw, s->fourcc) ||
 		    ALIGN_TO(height, 32) != ALIGN_TO(s->sh, 32))
 			copy_ret = -ENOTSUP; /* Copy the visible rectangle on the CPU. */
 		else
@@ -755,7 +763,7 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
        if (!ret)
         qt->present_gpu_write = 1;
       } else
-       ret=surface_begin_present_write(ctx->session,qt,ctx->output2_gpu);
+       ret=surface_begin_present_write(ctx->session,qt,ctx->output2_gpu || ctx->ubwc_output);
       if(ret)return ret;
      } else if (ctx->direct_capture ||
 					    (ctx->vk_copy && !ctx->vk_copy_failed))

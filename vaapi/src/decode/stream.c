@@ -41,6 +41,7 @@ reset_decoder_session_state(struct vpu_decode_ctx *ctx)
 	/* A new firmware session gets a fresh GPU-copy attempt even if the
 	 * previous session hit a transient Vulkan import/submit failure. */
 	ctx->vk_copy_failed = 0;
+	ctx->ubwc_output = 0;
 	target_ring_reset(ctx);
 	ctx->seq = 0;
 	ctx->field_open = 0;
@@ -132,10 +133,14 @@ ensure_decoder(struct vpu_decode_ctx *ctx)
 		}
 		ctx->output2_gpu = 1;
 	}
+	vpu_platform_session_set_ubwc(ctx->session,
+		!ctx->output2_gpu && ctx->pixel_format == VPU_PIXEL_FORMAT_NV12 &&
+		ctx->vk_copy && vpu_vk_copy_ubwc_nv12_supported(ctx->vk_copy));
 	ret = vpu_platform_session_open(ctx->session, ctx->width, ctx->height,
 			       ctx->codec, ctx->pixel_format);
 	if (ret)
 		return ret;
+	ctx->ubwc_output = vpu_platform_session_ubwc_output(ctx->session);
 	if (ctx->direct_capture) {
 		int fds[VPU_MAX_SURFACES];
 		size_t sizes[VPU_MAX_SURFACES];

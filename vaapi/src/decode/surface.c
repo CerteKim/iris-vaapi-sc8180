@@ -1262,8 +1262,15 @@ vpu_surfaces_create(void)
   detect_cpu_clusters(t);
  }
 
-	if (t && !vpu_sc8180x_present() && getenv("VPU_VULKAN_COPY"))
-		t->vk_copy = vpu_vk_copy_create();
+	if (t) {
+		if (vpu_sc8180x_present()) {
+			if (!getenv("VPU_DISABLE_UBWC") && !vpu_sc_output2_export() &&
+			    !getenv("VPU_TEST_BOOK_S_OUTPUT2"))
+				t->vk_copy = vpu_vk_copy_shared_get();
+		} else if (getenv("VPU_VULKAN_COPY")) {
+			t->vk_copy = vpu_vk_copy_create();
+		}
+	}
 	return t;
 }
 
@@ -1282,9 +1289,11 @@ vpu_surfaces_destroy(struct vpu_surfaces *t)
 		if (s->owner)
 			(void)finish_vk_surface(s->owner, s->id, 1);
 		if (s->owner) {
-			vpu_vk_copy_forget(s->owner->vk_copy, s->backing_serial);
+			if (s->owner->vk_copy != t->vk_copy)
+				vpu_vk_copy_forget(s->owner->vk_copy, s->backing_serial);
 			vpu_gles_copy_forget(s->owner->gles_copy, s->backing_serial);
 		}
+		vpu_vk_copy_forget(t->vk_copy, s->backing_serial);
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
 			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));
@@ -1407,9 +1416,11 @@ vpu_surfaces_free(struct vpu_surfaces *t, VASurfaceID id)
 		if (s->owner)
 			(void)finish_vk_surface(s->owner, s->id, 1);
 		if (s->owner) {
-			vpu_vk_copy_forget(s->owner->vk_copy, s->backing_serial);
+			if (s->owner->vk_copy != t->vk_copy)
+				vpu_vk_copy_forget(s->owner->vk_copy, s->backing_serial);
 			vpu_gles_copy_forget(s->owner->gles_copy, s->backing_serial);
 		}
+		vpu_vk_copy_forget(t->vk_copy, s->backing_serial);
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
 			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));

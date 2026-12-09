@@ -27,6 +27,7 @@ struct v4l2_dec_frame {
 	__u64 timestamp;
 	uint64_t capture_generation;
 	bool cpu_output2;
+	bool ubwc_output;
 	unsigned int output2_slot_id; /* leased slot + 1, or zero */
 };
 
@@ -43,6 +44,8 @@ struct v4l2_dec {
 	bool draining;
 	bool output2_gpu;
 	bool output2_export;
+	bool ubwc_allowed;
+	bool ubwc_output;
 	unsigned int output2_reads, output2_returns, output2_exports;
 	int fd;
 	void (*release_fd)(int fd, bool reusable);

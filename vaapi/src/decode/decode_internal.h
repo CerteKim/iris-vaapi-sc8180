@@ -104,6 +104,7 @@ struct vpu_decode_ctx {
 	struct vpu_vk_copy *vk_copy;
 	int vk_copy_failed;
 	int output2_gpu;
+	int ubwc_output;
 	struct {
 		int pending, fd;
 		unsigned int index;

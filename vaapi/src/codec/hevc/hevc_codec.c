@@ -395,7 +395,7 @@ static int hevc_build_access_unit(void *private,
   int depth_ok = main10 ? codec->picture.bit_depth_luma_minus8 == 2 &&
       codec->picture.bit_depth_chroma_minus8 == 2 :
       !codec->picture.bit_depth_luma_minus8 && !codec->picture.bit_depth_chroma_minus8;
-  unsigned int dpb_limit = main10 ? 15 : 4;
+  unsigned int dpb_limit = (main10 || vpu_sc8180x_reorder()) ? 15 : 4;
 
   if (!vpu_sc8180x_flexible() || (codec->profile != VAProfileHEVCMain && !main10) || codec->picture.pic_width_in_luma_samples>codec->width || codec->picture.pic_height_in_luma_samples>codec->height || codec->width-codec->picture.pic_width_in_luma_samples>=32 || codec->height-codec->picture.pic_height_in_luma_samples>=32 || !vpu_sc8180x_geometry(codec->picture.pic_width_in_luma_samples,codec->picture.pic_height_in_luma_samples) ||
       !depth_ok ||

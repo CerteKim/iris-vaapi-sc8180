@@ -271,25 +271,29 @@ static int constraint_flags(VAProfile profile)
 /* Pick a level from the coded macroblock dimensions.  Height-only selection
  * incorrectly labels wide 4K/8K streams and makes the generated SPS reject
  * otherwise valid pictures. */
-static int level_for_size(unsigned int width, unsigned int height)
+static int level_for_size(unsigned int width, unsigned int height,
+			  unsigned int num_ref_frames)
 {
 	uint64_t mb = ((uint64_t)width + 15) / 16 *
 		      (((uint64_t)height + 15) / 16);
 	uint64_t mbps = mb * 30;
+	uint64_t dpb_mbs = mb * (num_ref_frames ? num_ref_frames : 1);
 	static const struct {
-		unsigned int level, max_mbps, max_fs;
+		unsigned int level, max_mbps, max_fs, max_dpb_mbs;
 	} limits[] = {
-		{ 10, 1485, 99 }, { 11, 3000, 396 }, { 12, 6000, 396 },
-		{ 13, 11880, 396 }, { 21, 19800, 792 }, { 22, 20250, 1620 },
-		{ 30, 40500, 1620 }, { 31, 108000, 3600 },
-		{ 32, 216000, 5120 }, { 40, 245760, 8192 },
-		{ 42, 522240, 8704 }, { 50, 589824, 22080 },
-		{ 51, 983040, 36864 },
+		{ 10, 1485, 99, 396 }, { 11, 3000, 396, 900 },
+		{ 12, 6000, 396, 2376 }, { 13, 11880, 396, 2376 },
+		{ 21, 19800, 792, 4752 }, { 22, 20250, 1620, 8100 },
+		{ 30, 40500, 1620, 8100 }, { 31, 108000, 3600, 18000 },
+		{ 32, 216000, 5120, 20480 }, { 40, 245760, 8192, 32768 },
+		{ 42, 522240, 8704, 34816 }, { 50, 589824, 22080, 110400 },
+		{ 51, 983040, 36864, 184320 },
 	};
 	unsigned int i;
 
 	for (i = 0; i < sizeof(limits) / sizeof(limits[0]); i++)
-		if (mb <= limits[i].max_fs && mbps <= limits[i].max_mbps)
+		if (mb <= limits[i].max_fs && mbps <= limits[i].max_mbps &&
+		    dpb_mbs <= limits[i].max_dpb_mbs)
 			return limits[i].level;
 	return 52;
 }
@@ -311,7 +315,7 @@ int h264_sc_picture_supported(const VAPictureParameterBufferH264 *pic,
 	    pic->seq_fields.bits.pic_order_cnt_type == 1 ||
 	    pic->seq_fields.bits.pic_order_cnt_type == 3 ||
 	    (!flexible && pic->seq_fields.bits.pic_order_cnt_type != 2) ||
-	    pic->num_ref_frames > (flexible ? 4 : 1) ||
+	    pic->num_ref_frames > (vpu_sc8180x_reorder() ? 16 : (flexible ? 4 : 1)) ||
 	    pic->seq_fields.bits.log2_max_frame_num_minus4 > 12 ||
 	    pic->seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 > 12 ||
 	    (profile == VAProfileH264ConstrainedBaseline &&
@@ -375,7 +379,7 @@ int h264_build_sps(uint8_t *out, size_t out_size,
 	bs_put(&b, 0x67, 8);	/* NAL header: forbidden=0, ref_idc=3, type=7 */
 	bs_put(&b, profile_idc(profile), 8);
 	bs_put(&b, constraint_flags(profile), 8);
-	bs_put(&b, level_for_size(coded_width, coded_height), 8);
+	bs_put(&b, level_for_size(coded_width, coded_height, pic->num_ref_frames), 8);
 	bs_ue(&b, sps_id);
 	if (high_profile) {
 		bs_ue(&b, cfi);

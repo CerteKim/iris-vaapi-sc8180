@@ -100,13 +100,31 @@ static int enable_exported_output2(struct v4l2_dec *d)
 
 	for (unsigned int i = 0; i < SC_EXPORT_MAX_SLOTS; i++)
 		d->output2_fds[i] = -1;
-	if (!iris_fd_pool_export_enabled(d->fd)) {
+	if (iris_fd_pool_export_mode(d->fd) != 1) {
 		if (ioctl(d->fd, VIDIOC_IRIS_SC_OUTPUT2_HANDOFF, &req) < 0)
 			return -errno;
-		iris_fd_pool_mark_exported(d->fd);
+		iris_fd_pool_set_export_mode(d->fd, 1);
 	}
 	d->output2_export = true;
 	d->output2_handoff = true;
+	return 0;
+}
+
+static int enable_ubwc_output(struct v4l2_dec *d)
+{
+	struct iris_sc_output2_handoff req = { .op = IRIS_SC_OUTPUT2_ENABLE_UBWC };
+
+	for (unsigned int i = 0; i < SC_EXPORT_MAX_SLOTS; i++)
+		d->output2_fds[i] = -1;
+	if (iris_fd_pool_export_mode(d->fd) != 2) {
+		if (ioctl(d->fd, VIDIOC_IRIS_SC_OUTPUT2_HANDOFF, &req) < 0)
+			return -errno;
+		iris_fd_pool_set_export_mode(d->fd, 2);
+	}
+	d->output2_export = true;
+	d->output2_handoff = true;
+	d->output2_gpu = true;
+	d->ubwc_output = true;
 	return 0;
 }
 
@@ -485,9 +503,11 @@ int v4l2_dec_open(struct v4l2_dec *d, const char *dev,
 		  unsigned int pixelformat, unsigned int cap_pixelformat)
 {
 	char *discovered = NULL;
+	bool ubwc_allowed = d->ubwc_allowed;
 	int fd, ret;
 
 	memset(d, 0, sizeof(*d));
+	d->ubwc_allowed = ubwc_allowed;
 	d->cap_memory = V4L2_MEMORY_MMAP;
 	d->fd = -1;
 
@@ -521,10 +541,12 @@ int v4l2_dec_open_fd(struct v4l2_dec *d, int fd, bool recycle,
 	struct v4l2_format cap_fmt;
 	struct v4l2_requestbuffers req;
 	struct v4l2_event_subscription sub;
+	bool ubwc_allowed = d->ubwc_allowed;
 	unsigned int i;
 	int ret;
 
 	memset(d, 0, sizeof(*d));
+	d->ubwc_allowed = ubwc_allowed;
 	d->cap_memory = V4L2_MEMORY_MMAP;
 	d->fd = fd;
 	d->release_fd = release;
@@ -591,9 +613,17 @@ int v4l2_dec_open_fd(struct v4l2_dec *d, int fd, bool recycle,
 		goto error;
 	}
 
-	bool cpu_export = recycle &&
+	bool ubwc_export = recycle && d->ubwc_allowed &&
+			   iris_fd_pool_ubwc_output(pixelformat, cap_pixelformat, width, height);
+	bool cpu_export = !ubwc_export && recycle &&
 			  iris_fd_pool_cpu_output2(pixelformat, cap_pixelformat, width, height);
-	if (cpu_export || (cap_pixelformat == V4L2_PIX_FMT_NV12 && pixelformat == V4L2_PIX_FMT_VP9 &&
+	if (ubwc_export) {
+		ret = enable_ubwc_output(d);
+		if (ret) {
+			fprintf(stderr, "VA single-stream UBWC setup: %s\n", strerror(-ret));
+			goto error;
+		}
+	} else if (cpu_export || (cap_pixelformat == V4L2_PIX_FMT_NV12 && pixelformat == V4L2_PIX_FMT_VP9 &&
 			   vpu_sc_output2_test(width, height))) {
 		unsigned int cap_size = cap_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
 
@@ -944,6 +974,7 @@ int v4l2_dec_dqcap(struct v4l2_dec *d, struct v4l2_dec_frame *frame)
 			   b.timestamp.tv_usec * 1000ULL;
 	frame->capture_generation = d->cap_generation;
 	frame->cpu_output2 = false;
+	frame->ubwc_output = false;
 	frame->output2_slot_id = 0;
 	d->cap_queued[b.index] = 0;
 	if (vpu_sc8180x_bringup() && (b.flags & V4L2_BUF_FLAG_ERROR))
@@ -964,30 +995,49 @@ int v4l2_dec_dqcap(struct v4l2_dec *d, struct v4l2_dec_frame *frame)
 		    (!d->output2_export && !d->output2_gpu && !d->output2_maps[req.slot]))
 			return -EPROTO;
 		d->output2_lease[b.index] = req;
-		if (d->output2_export && !d->output2_gpu) {
-			if (!d->output2_maps[req.slot]) {
+		if (d->ubwc_output) {
+			if (!d->output2_map_sizes[req.slot]) {
 				ret = cache_output2_fd(d, &req);
 				if (ret)
 					goto return_lease;
 				off_t dmabuf_sz = lseek(d->output2_fds[req.slot], 0, SEEK_END);
-				size_t map_sz = dmabuf_sz > 0 ? (size_t)dmabuf_sz : d->output2_bytes;
-				void *map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED,
-						 d->output2_fds[req.slot], 0);
-				if (map == MAP_FAILED) {
-					ret = -errno;
+				if (dmabuf_sz <= 0) {
+					ret = -EPROTO;
 					goto return_lease;
 				}
-				d->output2_maps[req.slot] = map;
-				d->output2_map_sizes[req.slot] = map_sz;
+				d->output2_map_sizes[req.slot] = (size_t)dmabuf_sz;
 			}
-			frame->cpu_output2 = true;
-		}
-		frame->mem = d->output2_maps[req.slot];
-		if (d->output2_gpu)
+			frame->ubwc_output = true;
+			frame->mem = NULL;
 			frame->output2_slot_id = req.slot + 1;
-		frame->bytesused = d->output2_map_sizes[req.slot] ?
-			(unsigned int)d->output2_map_sizes[req.slot] : d->output2_bytes;
-		d->output2_reads++;
+			frame->bytesused = (unsigned int)d->output2_map_sizes[req.slot];
+			d->output2_reads++;
+		} else {
+			if (d->output2_export && !d->output2_gpu) {
+				if (!d->output2_maps[req.slot]) {
+					ret = cache_output2_fd(d, &req);
+					if (ret)
+						goto return_lease;
+					off_t dmabuf_sz = lseek(d->output2_fds[req.slot], 0, SEEK_END);
+					size_t map_sz = dmabuf_sz > 0 ? (size_t)dmabuf_sz : d->output2_bytes;
+					void *map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED,
+							 d->output2_fds[req.slot], 0);
+					if (map == MAP_FAILED) {
+						ret = -errno;
+						goto return_lease;
+					}
+					d->output2_maps[req.slot] = map;
+					d->output2_map_sizes[req.slot] = map_sz;
+				}
+				frame->cpu_output2 = true;
+			}
+			frame->mem = d->output2_maps[req.slot];
+			if (d->output2_gpu)
+				frame->output2_slot_id = req.slot + 1;
+			frame->bytesused = d->output2_map_sizes[req.slot] ?
+				(unsigned int)d->output2_map_sizes[req.slot] : d->output2_bytes;
+			d->output2_reads++;
+		}
 	}
 
 	return d->eos ? 1 : 0;
@@ -1063,7 +1113,8 @@ int v4l2_dec_export(struct v4l2_dec *d, unsigned int cap_index, int *fd,
 		if (*fd < 0)
 			return -errno;
 		*pitch = d->cap_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
-		*size = SC_IMPORT_BYTES;
+		*size = (d->ubwc_output && d->output2_map_sizes[lease->slot]) ?
+			(unsigned int)d->output2_map_sizes[lease->slot] : SC_IMPORT_BYTES;
 		return 0;
 	}
 	memset(&exp, 0, sizeof(exp));

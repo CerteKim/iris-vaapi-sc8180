@@ -94,9 +94,9 @@ static int vp9_random_access(const struct vp9_codec *codec)
 	return ((byte >> (profile == 3 ? 1 : 2)) & 1) == 0;
 }
 
-/* Materialize a hidden Profile 0 VA target through a normal VP9 superframe.
- * The second subframe displays a slot just refreshed by the first. The
- * resulting CAPTURE frame therefore belongs to the caller's hidden target.
+/* Materialize a hidden Profile 0 or Profile 2 VA target through a normal VP9
+ * superframe. The second subframe displays a slot just refreshed by the first.
+ * The resulting CAPTURE frame therefore belongs to the caller's hidden target.
  */
 static int vp9_materialize_hidden(struct vp9_codec *codec)
 {
@@ -104,22 +104,36 @@ static int vp9_materialize_hidden(struct vp9_codec *codec)
 	const size_t length = codec->frame_length;
 	uint8_t suffix[11] = {0};
 	unsigned int offset, refresh, slot, magnitude, i;
+	bool profile2;
 	int ret;
 
-	if (codec->materialized || (data[0] & 0xfa) != 0x80)
+	if (codec->materialized || (data[0] & 0xea) != 0x80)
 		return 0;
 	if (length > UINT32_MAX)
 		return -E2BIG;
+	profile2 = (data[0] & 0x10) != 0;
 
 	refresh = 0xff;
 	if (data[0] & 4) {
 		if (length < 3)
 			return -EINVAL;
 		/* After the first byte: intra_only, optional reset_frame_context,
-		 * optional sync code for intra-only Profile 0, then refresh flags. */
+		 * optional sync code + color_config for intra-only, then refresh flags. */
 		offset = 1 + ((data[0] & 1) ? 0 : 2);
-		if (data[1] & 0x80)
+		if (data[1] & 0x80) {
 			offset += 24;
+			if (profile2) {
+				unsigned int cs_off = offset + 1;
+				unsigned int cs;
+
+				if (length < 3 + cs_off / 8)
+					return -EINVAL;
+				cs = (((data[1 + cs_off / 8] << 8) |
+				       data[2 + cs_off / 8]) >>
+				      (13 - cs_off % 8)) & 7;
+				offset += 4 + (cs != 7 ? 1 : 0);
+			}
+		}
 		if (length < 3 + offset / 8)
 			return -EINVAL;
 		refresh = ((data[1 + offset / 8] << 8 |
@@ -132,7 +146,7 @@ static int vp9_materialize_hidden(struct vp9_codec *codec)
 	for (magnitude = 1;
 	     magnitude < 4 && (length >> (8 * magnitude)); ++magnitude)
 		;
-	suffix[0] = 0x88 | slot;
+	suffix[0] = (data[0] & 0x30) | 0x88 | slot;
 	suffix[1] = 0xc1 | ((magnitude - 1) << 3);
 	for (i = 0; i < magnitude; ++i)
 		suffix[2 + i] = (length >> (8 * i)) & 0xff;

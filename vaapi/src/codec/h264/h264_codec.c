@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -170,6 +171,16 @@ static int h264_render(void *private, VABufferType type, const void *data,
 	}
 }
 
+static int h264_is_intra_only(const struct h264_codec *codec)
+{
+	if (!codec->slice_count)
+		return 0;
+	for (unsigned int i = 0; i < codec->slice_count; i++)
+		if (codec->slices[i].slice_type % 5 != 2)
+			return 0;
+	return 1;
+}
+
 static int h264_random_access(const struct h264_codec *codec)
 {
 	size_t offset = 0;
@@ -276,8 +287,21 @@ static int h264_build_access_unit(void *private,
 		if (!h264_sc_picture_supported(&codec->picture, codec->profile,
 					       codec->width, codec->height) ||
 		    (!vpu_sc8180x_flexible() && codec->slice_count != 1) ||
-                    !codec->slice_count || codec->slice_count > H264_MAX_SLICES)
+                    !codec->slice_count || codec->slice_count > H264_MAX_SLICES) {
+			fprintf(stderr, "[h264-sc] rejected pic profile=%d size=%ux%u mbs=%ux%u refs=%u poc_type=%u field=%u/%u chroma=%u depth=%u/%u slices=%u\n",
+				codec->profile, codec->width, codec->height,
+				codec->picture.picture_width_in_mbs_minus1 + 1,
+				codec->picture.picture_height_in_mbs_minus1 + 1,
+				codec->picture.num_ref_frames,
+				codec->picture.seq_fields.bits.pic_order_cnt_type,
+				codec->picture.seq_fields.bits.frame_mbs_only_flag,
+				codec->picture.pic_fields.bits.field_pic_flag,
+				codec->picture.seq_fields.bits.chroma_format_idc,
+				codec->picture.bit_depth_luma_minus8,
+				codec->picture.bit_depth_chroma_minus8,
+				codec->slice_count);
 			return -ENOTSUP;
+		}
 		for (size_t i = 0; i < codec->slice_count; i++)
 			/* Weighted prediction may duplicate a DPB picture in L0.
 			 * Bound VA's list separately from the four-picture DPB. */
@@ -299,10 +323,16 @@ static int h264_build_access_unit(void *private,
 	if (!codec->have_picture || !codec->slice_length)
 		return -EINVAL;
 	if (vpu_sc8180x_flexible() &&
-	    ((!codec->sc_have_poc && !h264_random_access(codec)) ||
+	    ((!codec->sc_have_poc && !h264_random_access(codec) &&
+	      !(vpu_sc8180x_reorder() && h264_is_intra_only(codec))) ||
 	     (codec->sc_have_poc && !vpu_sc8180x_reorder() && !h264_random_access(codec) &&
-	      codec->picture.CurrPic.TopFieldOrderCnt <= codec->sc_last_poc)))
+	      codec->picture.CurrPic.TopFieldOrderCnt <= codec->sc_last_poc))) {
+		fprintf(stderr, "[h264-sc] rejected start/poc have_poc=%d ra=%d intra=%d poc=%d last=%d\n",
+			codec->sc_have_poc, h264_random_access(codec),
+			h264_is_intra_only(codec),
+			codec->picture.CurrPic.TopFieldOrderCnt, codec->sc_last_poc);
 		return -ENOTSUP;
+	}
 	if (codec->slice_length > SIZE_MAX - sizeof(codec->last_sps) -
 	    sizeof(codec->last_pps) - 16)
 		return -E2BIG;

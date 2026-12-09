@@ -85,7 +85,7 @@ $(DRIVER): $(VAAPI_OBJS) $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OB
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC -shared $(CPPFLAGS) -Isrc -o $@ $(VAAPI_OBJS) $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ) $(GLES_COPY_OBJ) $(LDFLAGS) $(LDLIBS)
 
-$(VAAPI_CORE_OBJ): src/vaapi/vaapi.c $(VAAPI_DEPS) src/gles_copy.h src/sc8180x_bringup.h
+$(VAAPI_CORE_OBJ): src/vaapi/vaapi.c $(VAAPI_DEPS) src/gles_copy.h src/vk_copy.h src/sc8180x_bringup.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/vaapi/vaapi.c
 

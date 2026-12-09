@@ -13,6 +13,7 @@ struct iris_sc_import_output2;
 struct iris_sc_output2_handoff;
 struct iris_sc_output2_export_fd;
 bool iris_sc_cpu_output2_supported(void);
+bool iris_sc_ubwc_output_supported(void);
 int iris_sc_output2_export_fd(struct iris_inst *inst, struct iris_sc_output2_export_fd *req);
 int iris_sc_output2_handoff(struct iris_inst *inst, struct iris_sc_output2_handoff *req);
 int iris_sc_import_output2(struct iris_inst *inst, const struct iris_sc_import_output2 *req);

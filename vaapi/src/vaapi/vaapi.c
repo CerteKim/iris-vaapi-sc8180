@@ -7,6 +7,7 @@
 
 #include "vaapi_internal.h"
 #include "gles_copy.h"
+#include "vk_copy.h"
 #include "sc8180x_bringup.h"
 #include <va/va_dricommon.h>
 
@@ -263,6 +264,9 @@ __vaDriverInit_1_0(VADriverContextP ctx, int major_version, int minor_version)
 			ctx->pDriverData = NULL;
 			return VA_STATUS_ERROR_OPERATION_FAILED;
 		}
+		if (vpu_sc8180x_present() && !getenv("VPU_DISABLE_UBWC") &&
+		    !vpu_sc_output2_export() && !getenv("VPU_TEST_BOOK_S_OUTPUT2"))
+			vpu_vk_copy_shared_prepare();
 		snprintf(dd->vendor, sizeof(dd->vendor),
 			 "vpu-vaapi: %s (%s) %s",
 			 vpu_platform_description(dd->platform),

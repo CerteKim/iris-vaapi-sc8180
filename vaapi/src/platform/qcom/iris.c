@@ -181,7 +181,11 @@ static int qcom_iris_open(void *session, const char *device,
 		return v4l2_dec_open(session, device, width, height, v4l2_codec_format(codec),
 				     (unsigned int)format);
 	if (mode != IRIS_FD_DEFAULT) {
-		int fd = iris_fd_pool_take(device, output2 ||
+		struct v4l2_dec *d = session;
+		bool use_ubwc = mode == IRIS_FD_RECYCLE && d->ubwc_allowed &&
+				iris_fd_pool_ubwc_output(v4l2_codec_format(codec),
+							 (unsigned int)format, width, height);
+		int fd = iris_fd_pool_take(device, output2 || use_ubwc ||
 			(mode == IRIS_FD_RECYCLE &&
 			 iris_fd_pool_cpu_output2(v4l2_codec_format(codec), (unsigned int)format,
 						  width, height)));
@@ -216,6 +220,7 @@ static int qcom_iris_dequeue_frame(void *session, struct vpu_decoded_frame *fram
 	frame->timestamp = native.timestamp;
 	frame->capture_generation = native.capture_generation;
 	frame->cpu_output2 = native.cpu_output2;
+	frame->ubwc_output = native.ubwc_output;
 	frame->output2_slot_id = native.output2_slot_id;
 	return ret;
 }
@@ -223,6 +228,16 @@ static int qcom_iris_dequeue_frame(void *session, struct vpu_decoded_frame *fram
 static void qcom_iris_close(void *session)
 {
 	v4l2_dec_close(session);
+}
+
+static void qcom_iris_set_ubwc(void *session, bool allow)
+{
+	((struct v4l2_dec *)session)->ubwc_allowed = allow;
+}
+
+static bool qcom_iris_ubwc_output(const void *session)
+{
+	return ((const struct v4l2_dec *)session)->ubwc_output;
 }
 
 static int qcom_iris_set_capture_dmabufs(void *session, const int *fds,
@@ -351,6 +366,8 @@ const struct vpu_platform_ops qcom_vpu_platform_ops = {
 	.session_destroy = qcom_iris_session_destroy,
 	.open = qcom_iris_open,
 	.close = qcom_iris_close,
+	.set_ubwc = qcom_iris_set_ubwc,
+	.ubwc_output = qcom_iris_ubwc_output,
 	.set_capture_dmabufs = qcom_iris_set_capture_dmabufs,
 	.start = qcom_iris_start,
 	.poll = qcom_iris_poll,

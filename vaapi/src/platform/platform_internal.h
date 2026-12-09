@@ -21,6 +21,8 @@ struct vpu_platform_ops {
 		    unsigned int height, enum vpu_codec_id codec,
 		    enum vpu_pixel_format format);
 	void (*close)(void *session);
+	void (*set_ubwc)(void *session, bool allow);
+	bool (*ubwc_output)(const void *session);
 	int (*set_capture_dmabufs)(void *session, const int *fds,
 				   const size_t *sizes, unsigned int count);
 	int (*start)(void *session);

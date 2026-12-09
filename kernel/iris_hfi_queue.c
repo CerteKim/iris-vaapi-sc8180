@@ -169,6 +169,14 @@ static bool iris_sc_allow_cmd(struct iris_core *core, u32 *words, u32 pkt_size)
 
 	if (pkt_size == 12 && words[1] == 0x10001 && !completion_done(&core->core_init_done))
 		return true;
+	if (pkt_size == 56 && words[0] == 56 && words[1] == 0x10005 &&
+	    words[2] == 1 && words[3] == 0x8 && !words[4] && !words[5] &&
+	    (words[6] & ~7u) == 0 && words[6] &&
+	    (!(words[6] & 1u) || words[7] == 4 || words[7] == 8) &&
+	    (!(words[6] & 2u) || words[8] == 32 || words[8] == 64) &&
+	    (!(words[6] & 4u) || (words[9] >= 13 && words[9] <= 19)) &&
+	    !words[10] && !words[11] && !words[12] && !words[13])
+		return true;
 	if (core->sc8180x_reorder)
 		return sc_async_command(words,pkt_size,&core->sc_format,core->sc_req_output,core->sc_req_internal,core->sc_req_count);
 	if (core->sc8180x_flexible)

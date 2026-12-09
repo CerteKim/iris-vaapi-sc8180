@@ -32,7 +32,8 @@ static bool cpu_output2;
 static bool hevc_cpu_output2;
 static bool hevc_p010_output2;
 static bool all_cpu_output2;
-static bool export_enabled;
+static bool ubwc_output;
+static int export_mode;
 static char *pool_device;
 static unsigned int output_mask, capture_mask;
 static const unsigned int output_formats[] = {
@@ -127,6 +128,10 @@ static bool kernel_supports_recycle(const char *device, bool *cpu_export)
 	hevc_p010_output2 = *cpu_export && strstr(preflight, " hevc_p010_output2=1 ");
 	hevc_cpu_output2 = *cpu_export && strstr(preflight, " hevc_cpu_output2=1 ");
 	all_cpu_output2 = *cpu_export && strstr(preflight, " all_cpu_output2=1 ");
+	ubwc_output = supported && strstr(preflight, " ubwc_output=1 ") &&
+		      !getenv("VPU_DISABLE_UBWC") &&
+		      !getenv("VPU_TEST_BOOK_S_OUTPUT2_EXPORT") &&
+		      !getenv("VPU_TEST_BOOK_S_OUTPUT2");
 	fclose(file);
 	return supported;
 }
@@ -150,13 +155,14 @@ static int prepare_locked(const char *device, bool recycle)
 	if (!path)
 		return -ENOMEM;
 
-	separate_export_slot = recycle && (cpu_output2 || vpu_sc_output2_export());
+	separate_export_slot = recycle && (cpu_output2 || ubwc_output || vpu_sc_output2_export());
 	size_t count = recycle && !separate_export_slot ? 1 : ARRAY_SIZE(slots);
 	for (size_t i = 0; i < count; i++) {
 		slots[i].fd = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 		if (slots[i].fd < 0) {
-			if (i == 1 && cpu_output2) {
+			if (i == 1 && (cpu_output2 || ubwc_output)) {
 				cpu_output2 = false;
+				ubwc_output = false;
 				separate_export_slot = false;
 				count = 1;
 				break;
@@ -256,20 +262,45 @@ bool iris_fd_pool_cpu_output2(unsigned int output, unsigned int capture,
 	return available;
 }
 
-bool iris_fd_pool_export_enabled(int fd)
+bool iris_fd_pool_ubwc_output(unsigned int output, unsigned int capture,
+			      unsigned int width, unsigned int height)
 {
 	pthread_mutex_lock(&mutex);
-	bool enabled = separate_export_slot && slots[1].fd == fd && export_enabled;
+	bool available = pool_device && !forked_child && ubwc_output &&
+			 slots[1].fd >= 0 && capture == V4L2_PIX_FMT_NV12 &&
+			 width >= 64 && height >= 64 &&
+			 (output == V4L2_PIX_FMT_H264 ||
+			  output == V4L2_PIX_FMT_HEVC ||
+			  output == V4L2_PIX_FMT_VP9 ||
+			  output == V4L2_PIX_FMT_VP8);
 	pthread_mutex_unlock(&mutex);
-	return enabled;
+	return available;
+}
+
+int iris_fd_pool_export_mode(int fd)
+{
+	pthread_mutex_lock(&mutex);
+	int mode = (separate_export_slot && slots[1].fd == fd) ? export_mode : 0;
+	pthread_mutex_unlock(&mutex);
+	return mode;
+}
+
+void iris_fd_pool_set_export_mode(int fd, int mode)
+{
+	pthread_mutex_lock(&mutex);
+	if (separate_export_slot && slots[1].fd == fd)
+		export_mode = mode;
+	pthread_mutex_unlock(&mutex);
+}
+
+bool iris_fd_pool_export_enabled(int fd)
+{
+	return iris_fd_pool_export_mode(fd) == 1;
 }
 
 void iris_fd_pool_mark_exported(int fd)
 {
-	pthread_mutex_lock(&mutex);
-	if (separate_export_slot && slots[1].fd == fd)
-		export_enabled = true;
-	pthread_mutex_unlock(&mutex);
+	iris_fd_pool_set_export_mode(fd, 1);
 }
 
 int iris_fd_pool_take(const char *device, bool exported_output)
