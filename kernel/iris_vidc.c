@@ -24,6 +24,7 @@
 #include "iris_sc8180x.h"
 #include "iris_sc8180x_boot.h"
 #include "iris_sc8180x_async.h"
+#include "iris_sc8180x_enc.h"
 #include "iris_sc8180x_pool.h"
 
 #define IRIS_DRV_NAME "iris_driver"
@@ -176,6 +177,10 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src_vq->ops = inst->core->iris_vb2_ops;
 	src_vq->mem_ops = &vb2_dma_contig_memops;
+	if (IS_REACHABLE(CONFIG_VIDEOBUF2_VMALLOC) &&
+	    inst->core->sc8180x_host_buffers && inst->core->sc8180x_reorder &&
+	    inst->domain == ENCODER)
+		src_vq->mem_ops = &vb2_vmalloc_memops;
 	src_vq->drv_priv = inst;
 	src_vq->buf_struct_size = sizeof(struct iris_buffer);
 	src_vq->min_reqbufs_allocation = MIN_BUFFERS;
@@ -340,7 +345,10 @@ core_ready:
 	if (ret)
 		goto fail_m2m_ctx_release;
 
-	iris_sc_v4l2_source_init(inst);
+	if (inst->domain == ENCODER && core->sc8180x_reorder)
+		iris_sc_enc_init(inst);
+	else
+		iris_sc_v4l2_source_init(inst);
 	iris_add_session(inst);
 
 	inst->fh.m2m_ctx = inst->m2m_ctx;
@@ -721,7 +729,7 @@ static int iris_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subs
 
 static int iris_s_parm(struct file *filp, void *fh, struct v4l2_streamparm *a)
 {
-	struct iris_inst *inst = container_of(fh, struct iris_inst, fh);
+	struct iris_inst *inst = iris_get_inst(filp, fh);
 
 	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 	    a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
@@ -735,7 +743,7 @@ static int iris_s_parm(struct file *filp, void *fh, struct v4l2_streamparm *a)
 
 static int iris_g_parm(struct file *filp, void *fh, struct v4l2_streamparm *a)
 {
-	struct iris_inst *inst = container_of(fh, struct iris_inst, fh);
+	struct iris_inst *inst = iris_get_inst(filp, fh);
 
 	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 	    a->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
@@ -895,6 +903,18 @@ static int iris_sc_reqbufs(struct file *file, void *fh,
 		ret = iris_sc8180x_boot_if_needed(core);
 		if (ret)
 			return ret;
+		if (inst->domain == ENCODER) {
+			u32 hfi_codec = inst->codec == V4L2_PIX_FMT_H264 ? 0x2u :
+					inst->codec == V4L2_PIX_FMT_HEVC ? 0x2000u : 0u;
+			u32 enc_codecs = iris_sc_boot_encode_codecs(core);
+
+			if (!hfi_codec || !(enc_codecs & hfi_codec)) {
+				dev_warn(core->dev,
+					 "SC8180X ENC codec %#x not supported by firmware (encode_codecs=%#x)\n",
+					 hfi_codec, enc_codecs);
+				return -EOPNOTSUPP;
+			}
+		}
 	}
 	ret = v4l2_m2m_ioctl_reqbufs(file, fh, req);
 	if (ret || !release || !core->sc8180x_reorder ||
@@ -924,6 +944,8 @@ static int iris_sc_reqbufs(struct file *file, void *fh,
 	mutex_lock(&inst->lock);
 	inst->sc_drain_requested = false;
 	inst->sc_drain_finished = false;
+	inst->sc_enc_eos_requested = false;
+	inst->sc_enc_queued = 0;
 	inst->sc_drain_target = 0;
 	inst->sc_source_queued = 0;
 	inst->sc_frames_returned = 0;
@@ -939,6 +961,7 @@ static int iris_sc_reqbufs(struct file *file, void *fh,
 	v4l2_m2m_clear_state(inst->m2m_ctx);
 	spin_lock_irqsave(&inst->sc_frame_lock, flags);
 	WRITE_ONCE(inst->sc_drain_canceled, false);
+	WRITE_ONCE(inst->sc_enc_canceled, false);
 	spin_unlock_irqrestore(&inst->sc_frame_lock, flags);
 	mutex_unlock(&inst->lock);
 	return 0;
@@ -990,6 +1013,39 @@ static const struct v4l2_ioctl_ops iris_host_streaming_ioctl_ops = {
 const struct v4l2_ioctl_ops *iris_host_buffer_ioctl_ops(bool host_streaming)
 {
 	return host_streaming ? &iris_host_streaming_ioctl_ops : &iris_host_ioctl_ops;
+}
+
+static const struct v4l2_ioctl_ops iris_sc_enc_ioctl_ops = {
+	.vidioc_querycap = iris_querycap,
+	.vidioc_enum_fmt_vid_cap = iris_enum_fmt,
+	.vidioc_enum_fmt_vid_out = iris_enum_fmt,
+	.vidioc_enum_framesizes = iris_enum_framesizes,
+	.vidioc_enum_frameintervals = iris_enum_frameintervals,
+	.vidioc_try_fmt_vid_cap_mplane = iris_try_fmt_vid_mplane,
+	.vidioc_try_fmt_vid_out_mplane = iris_try_fmt_vid_mplane,
+	.vidioc_s_fmt_vid_cap_mplane = iris_s_fmt_vid_mplane,
+	.vidioc_s_fmt_vid_out_mplane = iris_s_fmt_vid_mplane,
+	.vidioc_g_fmt_vid_cap_mplane = iris_g_fmt_vid_mplane,
+	.vidioc_g_fmt_vid_out_mplane = iris_g_fmt_vid_mplane,
+	.vidioc_g_selection = iris_g_selection,
+	.vidioc_s_selection = iris_s_selection,
+	.vidioc_s_parm = iris_s_parm,
+	.vidioc_g_parm = iris_g_parm,
+	.vidioc_subscribe_event = iris_sc_enc_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+	.vidioc_reqbufs = iris_sc_reqbufs,
+	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+	.vidioc_qbuf = iris_sc_enc_qbuf,
+	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+	.vidioc_streamon = iris_sc_enc_streamon,
+	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_try_encoder_cmd = iris_sc_enc_try_encoder_cmd,
+	.vidioc_encoder_cmd = iris_sc_enc_encoder_cmd,
+};
+
+const struct v4l2_ioctl_ops *iris_host_enc_ioctl_ops(void)
+{
+	return &iris_sc_enc_ioctl_ops;
 }
 
 static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_enc = {

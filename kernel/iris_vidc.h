@@ -25,6 +25,7 @@ struct iris_surface_fence_cmd {
 
 void iris_init_ops(struct iris_core *core);
 const struct v4l2_ioctl_ops *iris_host_buffer_ioctl_ops(bool host_streaming);
+const struct v4l2_ioctl_ops *iris_host_enc_ioctl_ops(void);
 int iris_open(struct file *filp);
 int iris_close(struct file *filp);
 

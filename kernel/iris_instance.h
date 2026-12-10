@@ -114,6 +114,9 @@ struct iris_inst {
 	struct iris_core		*core;
 	struct work_struct sc_frame_work;
  struct delayed_work sc_async_work;
+ struct delayed_work sc_enc_work;
+ bool sc_enc_canceled, sc_enc_eos_requested;
+ u64 sc_enc_queued;
  unsigned long sc_async_eos_deadline;
 	struct work_struct sc_drain_work;
 	bool sc_drain_requested, sc_drain_canceled;

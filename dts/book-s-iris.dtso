@@ -15,11 +15,21 @@
 #define VENUS_GDSC 0
 #define VCODEC0_GDSC 1
 #define VCODEC1_GDSC 2
+#define QCOM_SCM_VMID_CP_NON_PIXEL 11
 
 &{/reserved-memory} {
 	video_iova: vpu-diag-iova {
 		iommu-addresses = <&venus 0 0 0 0x25800000>,
 				  <&venus 0 0xe0000000 0 0x20000000>;
+	};
+};
+
+&soc {
+	venus-sec-non-pixel {
+		compatible = "certe,sc8180x-venus-sec-non-pixel";
+		iommus = <&apps_smmu 0x2304 0x60>;
+		qcom,secure-vmid = <QCOM_SCM_VMID_CP_NON_PIXEL>;
+		status = "okay";
 	};
 };
 

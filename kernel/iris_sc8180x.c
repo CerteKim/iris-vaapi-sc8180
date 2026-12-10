@@ -36,6 +36,10 @@ static bool sc_test_10bit = true;
 module_param(sc_test_10bit, bool, 0444);
 MODULE_PARM_DESC(sc_test_10bit, "Book S linear P010 CAPTURE (default on; 0 disables it)");
 
+static bool sc_encoder = true;
+module_param(sc_encoder, bool, 0444);
+MODULE_PARM_DESC(sc_encoder, "Register the H.264/HEVC V4L2 encoder node when venus-sec-non-pixel is present (default on)");
+
 static const u8 fw_hash[SHA256_DIGEST_SIZE] = {
     0xe6, 0xed, 0xa8, 0xbb, 0xdc, 0x50, 0x5d, 0x05, 0xa3, 0x32, 0x97, 0x64, 0x36, 0x57, 0xcc, 0x5a,
     0x8e, 0xc2, 0x22, 0xcd, 0x33, 0x32, 0xbe, 0xe0, 0x14, 0xc2, 0x78, 0x76, 0x5c, 0xe7, 0xfe, 0x9a,
@@ -49,9 +53,11 @@ static const char *const paths[] = {"cpu-cfg", "video-mem"};
 struct sc8180x_preflight {
 	struct v4l2_device v4l2;
 	struct video_device *video;
+	struct video_device *video_enc;
 	struct sc8180x_boot *boot;
 	struct mutex boot_lock;
 	struct mutex ioctl_lock;
+	u32 iommu_mask;
 	bool s2idle_attempted;
 	bool s2idle_pending_resume;
 };
@@ -165,9 +171,10 @@ static ssize_t preflight_show(struct device *dev, struct device_attribute *attr,
 	struct sc8180x_preflight *sc = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf,
-			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=0x60 reqbufs_recycle=%u cpu_output2=%u hevc_cpu_output2=%u hevc_p010_output2=%u all_cpu_output2=%u ubwc_output=%u max_sessions=%u drc=1 codecs=h264,hevc%s bit_depth=8 max_width=%u max_height=%u\n",
+			  "ready mode=%s firmware_ready=%u sid=0x2300 mask=%#x reqbufs_recycle=%u cpu_output2=%u hevc_cpu_output2=%u hevc_p010_output2=%u all_cpu_output2=%u ubwc_output=%u max_sessions=%u drc=1 enc=%u codecs=h264,hevc%s bit_depth=8 max_width=%u max_height=%u\n",
 			  sc_bringup == 115 ? "decode" : "querycap-only",
 			  iris_sc_boot_ready(iris_sc_boot_core(sc->boot)),
+			  sc->iommu_mask ? sc->iommu_mask : 0x60u,
 			  sc_bringup == 115,
 			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
 			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
@@ -175,6 +182,7 @@ static ssize_t preflight_show(struct device *dev, struct device_attribute *attr,
 			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
 			  sc_bringup == 115 && iris_sc_ubwc_output_supported(),
 			  sc_bringup == 115 ? 8u : 1u,
+			  sc_bringup == 115 && sc->video_enc != NULL,
 			  sc_test_vpx == 8 ? ",vp8" : sc_test_vpx == 9 ? ",vp9" :
 			  sc_test_vpx == 10 ? ",vp8,vp9" : "",
 			  SC_NEXT_MAX_WIDTH, SC_NEXT_MAX_HEIGHT);
@@ -196,7 +204,7 @@ static DEVICE_ATTR_RO(rx_reject);
 static struct attribute *sc_attrs[] = {&dev_attr_preflight.attr, &dev_attr_firmware_boot.attr, &dev_attr_fill_replies.attr, &dev_attr_format_state.attr, &dev_attr_rx_reject.attr, NULL};
 ATTRIBUTE_GROUPS(sc);
 
-static int sc_validate_dt(struct platform_device *pdev)
+static int sc_validate_dt(struct platform_device *pdev, u32 *out_mask)
 {
 	struct device *dev = &pdev->dev;
 	struct of_phandle_args args;
@@ -217,11 +225,14 @@ static int sc_validate_dt(struct platform_device *pdev)
 	ret = of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 0, &args);
 	if (ret)
 		return ret;
-	ret = args.args_count == 2 && args.args[0] == 0x2300 && args.args[1] == 0x60 &&
+	ret = args.args_count == 2 && args.args[0] == 0x2300 &&
+		      (args.args[1] == 0x60 || args.args[1] == 0x64) &&
 		      (of_device_is_compatible(args.np, "qcom,sc8180x-smmu-500") ||
 		       of_device_is_compatible(args.np, "qcom,sm8150-smmu-500"))
 		  ? 0
 		  : -EINVAL;
+	if (!ret && out_mask)
+		*out_mask = args.args[1];
 	of_node_put(args.np);
 	if (ret)
 		return ret;
@@ -262,6 +273,7 @@ int iris_sc8180x_probe(struct platform_device *pdev)
 	struct sc8180x_preflight *sc;
 	struct sc8180x_boot *boot;
 	struct iris_core *core;
+	u32 iommu_mask = 0x60;
 	unsigned int i;
 	int ret;
 	if (sc_bringup != 0 && (sc_bringup != 115))
@@ -313,7 +325,7 @@ int iris_sc8180x_probe(struct platform_device *pdev)
 		iris_init_ops(core);
 		iris_session_init_caps(core);
 	}
-	ret = sc_validate_dt(pdev);
+	ret = sc_validate_dt(pdev, &iommu_mask);
 	if (ret)
 		return dev_err_probe(dev, ret, "SC8180X diagnostic DT preflight\n");
 	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
@@ -339,6 +351,7 @@ int iris_sc8180x_probe(struct platform_device *pdev)
 	if (!sc)
 		return -ENOMEM;
 	sc->boot = boot;
+	sc->iommu_mask = iommu_mask;
 	mutex_init(&sc->boot_lock);
 	sc->v4l2.release = sc_v4l2_release;
 	ret = v4l2_device_register(dev, &sc->v4l2);
@@ -379,9 +392,41 @@ int iris_sc8180x_probe(struct platform_device *pdev)
 		device_remove_groups(dev, sc_groups);
 		goto release_video;
 	}
+	if (sc_bringup == 115 && sc_encoder) {
+		struct device_node *sec_np =
+			of_find_compatible_node(NULL, NULL, "certe,sc8180x-venus-sec-non-pixel");
+		bool has_sec_np = sec_np && of_property_present(sec_np, "qcom,secure-vmid");
+
+		of_node_put(sec_np);
+		if (has_sec_np)
+			sc->video_enc = video_device_alloc();
+		if (sc->video_enc) {
+			strscpy(sc->video_enc->name, "qcom-iris-encoder",
+				sizeof(sc->video_enc->name));
+			sc->video_enc->v4l2_dev = &sc->v4l2;
+			sc->video_enc->lock = NULL;
+			sc->video_enc->release = video_device_release;
+			sc->video_enc->vfl_dir = VFL_DIR_M2M;
+			sc->video_enc->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE |
+						     V4L2_CAP_STREAMING;
+			core->vdev_enc = sc->video_enc;
+			video_set_drvdata(sc->video_enc, core);
+			sc->video_enc->fops = core->iris_v4l2_file_ops;
+			sc->video_enc->ioctl_ops = iris_host_enc_ioctl_ops();
+			ret = video_register_device(sc->video_enc, VFL_TYPE_VIDEO, -1);
+			if (ret) {
+				dev_warn(dev, "SC8180X Iris encoder registration failed: %d\n", ret);
+				core->vdev_enc = NULL;
+				video_device_release(sc->video_enc);
+				sc->video_enc = NULL;
+			}
+		}
+	}
 	dev_info(dev,
-		 "SC8180X Iris registered: %s; sc_bringup=%u; %s\n",
-		 video_device_node_name(sc->video), sc_bringup,
+		 "SC8180X Iris registered: dec=%s enc=%s; sc_bringup=%u; %s\n",
+		 video_device_node_name(sc->video),
+		 sc->video_enc ? video_device_node_name(sc->video_enc) : "none",
+		 sc_bringup,
 		 sc_bringup == 115 ? "firmware starts on buffer allocation" :
 		 "streaming disabled");
 	return 0;
@@ -399,7 +444,10 @@ void iris_sc8180x_remove(struct platform_device *pdev)
 	struct sc8180x_preflight *sc = platform_get_drvdata(pdev);
 
 	device_remove_groups(&pdev->dev, sc_groups);
+	if (sc->video_enc)
+		video_unregister_device(sc->video_enc);
 	video_unregister_device(sc->video);
+	iris_sc_enc_cleanup_sec_np(sc->boot);
 	v4l2_device_unregister(&sc->v4l2);
 	v4l2_device_put(&sc->v4l2);
 	platform_set_drvdata(pdev, NULL);

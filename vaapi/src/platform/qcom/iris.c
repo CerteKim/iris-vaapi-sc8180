@@ -81,13 +81,34 @@ static char *qcom_iris_discover_device(void)
 			return device;
 	}
 	if (glob("/sys/bus/platform/devices/aa00000.video-codec/video4linux/video[0-9]*",
-		 0, NULL, &devices) == 0 && devices.gl_pathc == 1) {
-		const char *name = strrchr(devices.gl_pathv[0], '/') + 1;
-		char path[64];
-		int length = snprintf(path, sizeof(path), "/dev/%s", name);
+		 0, NULL, &devices) == 0) {
+		for (size_t i = 0; i < devices.gl_pathc; i++) {
+			const char *vname = strrchr(devices.gl_pathv[i], '/') + 1;
+			char npath[128], label[128], dpath[64];
+			FILE *f;
+			int length;
 
-		if (length > 0 && (size_t)length < sizeof(path))
-			device = strdup(path);
+			if (devices.gl_pathc > 1) {
+				snprintf(npath, sizeof(npath), "%s/name", devices.gl_pathv[i]);
+				f = fopen(npath, "r");
+				if (!f)
+					continue;
+				if (!fgets(label, sizeof(label), f)) {
+					fclose(f);
+					continue;
+				}
+				fclose(f);
+				label[strcspn(label, "\n")] = '\0';
+				if (strcmp(label, "qcom-iris-decoder") &&
+				    strcmp(label, "Iris Decoder"))
+					continue;
+			}
+			length = snprintf(dpath, sizeof(dpath), "/dev/%s", vname);
+			if (length > 0 && (size_t)length < sizeof(dpath)) {
+				device = strdup(dpath);
+				break;
+			}
+		}
 	}
 	globfree(&devices);
 	return device;

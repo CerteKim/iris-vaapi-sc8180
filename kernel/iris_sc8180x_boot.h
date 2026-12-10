@@ -46,6 +46,7 @@ int iris_sc_v4l2_decode_buffer(struct iris_inst *inst, const void *input,
 		unsigned long input_size, void *capture, unsigned long capture_size);
 struct iris_core *iris_sc_boot_core(struct sc8180x_boot *b);
 bool iris_sc_boot_ready(struct iris_core *core);
+u32 iris_sc_boot_encode_codecs(struct iris_core *core);
 /* Session calls require inst->lock; detach requires it to be released. */
 int iris_sc_v4l2_session_open(struct iris_inst *inst);
 int iris_sc_v4l2_session_close(struct iris_inst *inst);
@@ -63,4 +64,5 @@ bool iris_sc_boot_attempted(struct sc8180x_boot *b);
 bool iris_sc_boot_suspend_idle(struct sc8180x_boot *b);
 int iris_sc_boot_keep_domains(struct sc8180x_boot *b);
 void iris_sc_boot_release_domains(struct sc8180x_boot *b);
+void iris_sc_enc_cleanup_sec_np(struct sc8180x_boot *b);
 #endif

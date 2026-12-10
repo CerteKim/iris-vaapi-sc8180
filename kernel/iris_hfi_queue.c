@@ -12,6 +12,7 @@
 #include "iris_hfi_queue.h"
 #include "iris_sc8180x_pool.h"
 #include "iris_sc8180x_frame.h"
+#include "iris_sc8180x_enc.h"
 #include "iris_vpu_common.h"
 
 static u32 iris_hfi_queue_table_size(struct iris_core *core)
@@ -196,6 +197,8 @@ static bool iris_sc_allow_cmd(struct iris_core *core, u32 *words, u32 pkt_size)
 
 		if (!inst)
 			return false;
+		if (inst->domain == ENCODER)
+			return iris_sc_enc_allow_cmd(words, pkt_size);
 		return sc_async_command(words, pkt_size, &inst->sc_hfi_format,
 					inst->sc_req_output, inst->sc_req_internal,
 					inst->sc_req_count);

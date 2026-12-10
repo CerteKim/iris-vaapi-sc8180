@@ -16,6 +16,7 @@
 #include "iris_sc8180x_pipe.h"
 #include "iris_sc8180x_rx_audit.h"
 #include "iris_sc8180x_async.h"
+#include "iris_sc8180x_enc.h"
 #include "iris_sc8180x_frame.h"
 #include "h264-720p-color.h"
 #include <media/v4l2-event.h>
@@ -42,6 +43,7 @@
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/cpumask.h>
@@ -91,6 +93,11 @@ static bool sc_dynamic_freq = true;
 module_param(sc_dynamic_freq, bool, 0644);
 MODULE_PARM_DESC(sc_dynamic_freq,
 		 "Scale VPU clock and MMCX corner per decode session (0=pin perf profile)");
+
+static unsigned int sc_enc_work_mode = 2;
+module_param(sc_enc_work_mode, uint, 0644);
+MODULE_PARM_DESC(sc_enc_work_mode,
+		 "Encoder HFI work mode: 1=STAGE_1 (single-stage), 2=STAGE_2 (CVP+VCODEC0, default)");
 
 struct sc_opp_level {
 	unsigned long rate;
@@ -213,10 +220,14 @@ enum sc_drc_phase {
 	SC_DRC_WAIT_CAPTURE,
 };
 
+struct sc_enc_state;
+
 struct sc8180x_session {
 	struct sc8180x_boot *boot;
 	struct iris_inst *inst;
 	u32 sid;
+	bool is_encoder;
+	struct sc_enc_state *enc;
 	bool failed;
 	bool fault_counted;
 	int result;
@@ -293,6 +304,9 @@ struct sc8180x_boot {
 	struct clk *clk[8];
 	struct reset_control *reset[2];
 	struct icc_path *icc[2];
+	struct device *sec_np_dev;
+	struct iommu_domain *sec_np_domain;
+	bool sec_np_tried;
 	bool uhd_bw_active;
 	u32 cur_bw_avg, cur_bw_peak;
 	unsigned long max_rate, cur_rate;
@@ -308,6 +322,7 @@ struct sc8180x_boot {
 	u32 ctrl_status;
 	u32 packets;
 	u32 decode_codecs;
+	u32 encode_codecs;
 	bool pinned;
 	bool irq_mode;
 	bool irq_quiet;
@@ -410,6 +425,12 @@ struct sc8180x_boot {
 };
 static int sc_async_message(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *p);
 static int sc_async_requeue_hidden(struct sc8180x_boot *b, struct sc8180x_session *s, u32 slot);
+static int sc_enc_rx_bufreq(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *reply);
+static int sc_enc_rx_ebd(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *reply);
+static int sc_enc_rx_fbd(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *reply);
+static void sc_enc_free_dma(struct sc8180x_boot *b, struct sc8180x_session *s);
+static int sc_enc_session_close_locked(struct sc8180x_boot *b, struct sc8180x_session *s,
+				       struct iris_inst *inst);
 
 static struct sc8180x_session *sc_lookup_session(struct sc8180x_boot *b, u32 sid)
 {
@@ -482,8 +503,12 @@ static void sc_session_fault(struct sc8180x_boot *b, struct sc8180x_session *s, 
 	complete(&s->frame_output_done);
 	complete(&s->eos_input_done);
 	complete(&s->eos_output_done);
-	if (s->inst)
-		iris_sc_async_wake(s->inst);
+	if (s->inst) {
+		if (s->is_encoder)
+			iris_sc_enc_wake(s->inst);
+		else
+			iris_sc_async_wake(s->inst);
+	}
 }
 
 static void sc_no_recovery(struct work_struct *work)
@@ -644,7 +669,7 @@ ssize_t iris_sc_boot_status(struct sc8180x_boot *b, char *buf)
 		return sysfs_emit(buf, "in progress\n");
 	return sysfs_emit(
 	    buf,
-	    "completed ret=%d ctrl=%#x sys_init_done=%u decode_codecs=%#x packets=%u cmd=%u/%u msg_read=%u "
+	    "completed ret=%d ctrl=%#x sys_init_done=%u decode_codecs=%#x encode_codecs=%#x packets=%u cmd=%u/%u msg_read=%u "
 	    "msg_write=%u irq_mode=%u irq=%d irq_count=%llu irq_replies=%llu irq_spurious=%llu "
 	    "irq_deferred=%llu irq_no_progress=%u irq_no_progress_limit=%u irq_error=%d irq_status=%#x irq_mask=%#x irq_clear=%#x irq_after=%#x "
 	    "prearm_status=%#x prearm_clear=%#x irq_quiet=%u irq_mask_before=%#x "
@@ -658,7 +683,7 @@ ssize_t iris_sc_boot_status(struct sc8180x_boot *b, char *buf)
 	    "pool_seen0=%#x pool_seen1=%#x dma_owned=%u pool_requeues=%u pool_reused_frames=%u "
 	    "source_events=%u staged_frames=%u staged_deliveries=%u host_drains=%u host_resumes=%u firmware_eos_disabled=%u eos_iris1=%u eos_alloc_zero=%u frame_corruptions=%u frame_corrupt_flags=%#x decoder_restarts=%u resume_refills=%u held_sources=%u start_noops=%u long_stream=%u frame_limit=%u cmd_wraps=%u msg_wraps=%u async_stops=%u async_pending=%u async_rejected=%u async_completed=%u fixture_verification=%u frame_completed=%u eos_requests=%u eos_ebds=%u eos_fbds=%u eos_completed=%u frame_picture=%u frame_idr_outputs=%u frame_p_outputs=%u frame_coded_bytes=%u frame_preloads=%u frame_inputs=%u frame_ebds=%u frame_sequences=%u frame_continues=%u "
 	    "frame_acks=%u frame_outputs=%u frame_verified=%u frame_ebd_bytes=%u frame_session_inputs=%u frame_result=%d frame_sha256=%*phN bridge_jobs=%u bridge_copied=%u bridge_completed=%u bridge_errors=%u bridge_input_sha256=%*phN core_hz=%lu mmcx=%u dvfs_transitions=%u active_sessions=%u session_errors=%u drc_events=%u; resources held until reboot\n",
-	    b->result, b->ctrl_status, completion_done(&b->core.core_init_done), b->decode_codecs, b->packets,
+	    b->result, b->ctrl_status, completion_done(&b->core.core_init_done), b->decode_codecs, b->encode_codecs, b->packets,
 	    b->core.command_queue.qhdr ? READ_ONCE(b->core.command_queue.qhdr->read_idx) : 0,
 	    b->core.command_queue.qhdr ? READ_ONCE(b->core.command_queue.qhdr->write_idx) : 0,
 	    b->core.message_queue.qhdr ? READ_ONCE(b->core.message_queue.qhdr->read_idx) : 0,
@@ -1121,6 +1146,9 @@ static int sc_parse_reply(struct sc8180x_boot *b)
       reply[4] != 0x1009 || !(reply[5] & BIT(1)))
    return -EPROTO;
   b->decode_codecs = reply[5];
+  b->encode_codecs = reply[6];
+  dev_info(c->dev, "SC8180X SYS_INIT decode_codecs=%#x encode_codecs=%#x\n",
+           b->decode_codecs, b->encode_codecs);
   iris_hfi_gen1_process_packet(c, c->response_packet);
   return c->state == IRIS_CORE_ERROR ? -EIO : 0;
  }
@@ -1132,6 +1160,19 @@ static int sc_parse_reply(struct sc8180x_boot *b)
   b->session_events++;
   dev_err(c->dev, "SC8180X SYS_ERROR data=%#x,%#x ext=%#x\n",
           reply[4], reply[5], reply[0] >= 28 ? reply[6] : 0);
+  if (c->sfr_vaddr) {
+   u32 sfr_size;
+   const char *msg;
+   size_t msg_len;
+
+   dma_rmb();
+   sfr_size = READ_ONCE(*(u32 *)c->sfr_vaddr);
+   if (sfr_size > sizeof(u32) && sfr_size <= SFR_SIZE) {
+    msg = (const char *)c->sfr_vaddr + sizeof(u32);
+    msg_len = strnlen(msg, sfr_size - sizeof(u32));
+    dev_err(c->dev, "SC8180X SYS_ERROR SFR: %.*s\n", (int)msg_len, msg);
+   }
+  }
   return -EPROTO;
  }
 
@@ -1145,7 +1186,16 @@ static int sc_parse_reply(struct sc8180x_boot *b)
   }
  }
 
- if (c->sc8180x_reorder && s && READ_ONCE(s->frame_armed)) {
+ if (s && s->is_encoder) {
+  if (reply[1] == HFI_MSG_SESSION_PROPERTY_INFO)
+   return sc_enc_rx_bufreq(b, s, reply);
+  if (reply[1] == HFI_MSG_SESSION_EMPTY_BUFFER)
+   return sc_enc_rx_ebd(b, s, reply);
+  if (reply[1] == HFI_MSG_SESSION_FILL_BUFFER)
+   return sc_enc_rx_fbd(b, s, reply);
+ }
+
+ if (c->sc8180x_reorder && s && !s->is_encoder && READ_ONCE(s->frame_armed)) {
   u32 exp = READ_ONCE(s->cmd_expected);
   bool draining_pool = exp == HFI_MSG_SESSION_STOP || exp == HFI_MSG_SESSION_FLUSH;
 
@@ -2181,6 +2231,8 @@ static void sc_session_free_dma(struct sc8180x_boot *b, struct sc8180x_session *
 	/* A consumed command or a failed shutdown does not return DMA ownership. */
 	if (!s || s->dma_owned)
 		return;
+	if (s->is_encoder)
+		sc_enc_free_dma(b, s);
 
 	if (s->frame_input)
 		dma_free_coherent(b->core.dev, SC_FRAME_INPUT_SIZE, s->frame_input, s->frame_input_iova);
@@ -2923,7 +2975,7 @@ static void sc_recalc_perf(struct sc8180x_boot *b, const char *reason)
 			continue;
 		active++;
 		spx = (u64)s->format.width * s->format.height;
-		if (s->format.bit_depth == 10)
+		if (s->format.bit_depth == 10 || s->is_encoder)
 			spx = (spx * 3ULL) / 2ULL;
 		total_px += spx;
 		sc_select_session_perf(b, &s->format, s->single_stream_ubwc,
@@ -3088,6 +3140,8 @@ static void sc_session_unregister_locked(struct sc8180x_boot *b, struct sc8180x_
 	spin_unlock_irqrestore(&b->sessions_lock, flags);
 }
 
+#include "iris_sc8180x_enc_core.h"
+
 /* V4L2 owns these instances; up to SC_MAX_SESSIONS concurrent firmware sessions
  * may be active. Each session owns its own mutex, pipe_lock, and DMA pools.
  */
@@ -3098,6 +3152,9 @@ int iris_sc_v4l2_session_open(struct iris_inst *inst)
 	unsigned long flags;
 	unsigned int slot;
 	int ret = 0;
+
+	if (inst->domain == ENCODER)
+		return 0;
 
 	if (!b->v4l2_mode || !iris_sc_boot_ready(inst->core))
 		return -EIO;
@@ -3286,6 +3343,8 @@ int iris_sc_v4l2_session_close(struct iris_inst *inst)
 	}
 	if (!iris_sc_boot_ready(inst->core)) {
 		ret = -EIO;
+	} else if (s->is_encoder) {
+		ret = sc_enc_session_close_locked(b, s, inst);
 	} else {
 		ret = sc_session_stop(b, s, inst);
 		if (!ret)

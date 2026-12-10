@@ -226,7 +226,8 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	inst->fw_caps[cap_id].value = ctrl->val;
 
-	if (vb2_is_streaming(q)) {
+	if (vb2_is_streaming(q) &&
+	    !(inst->core->sc8180x_host_buffers && inst->domain == ENCODER)) {
 		if (cap[cap_id].set)
 			cap[cap_id].set(inst, cap_id);
 	}

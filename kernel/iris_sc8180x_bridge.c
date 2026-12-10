@@ -6,6 +6,7 @@
 #include "iris_instance.h"
 #include "iris_sc8180x_boot.h"
 #include "iris_sc8180x_async.h"
+#include "iris_sc8180x_enc.h"
 #include "iris_sc8180x_frame.h"
 
 int iris_sc_v4l2_try_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
@@ -86,7 +87,13 @@ int iris_sc_v4l2_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cm
 void iris_sc_v4l2_cancel_frame(struct iris_inst *inst)
 {
  unsigned long flags;
- if(inst->core->sc8180x_reorder){iris_sc_async_cancel(inst);return;}
+ if (inst->core->sc8180x_reorder) {
+  if (inst->domain == ENCODER)
+   iris_sc_enc_cancel(inst);
+  else
+   iris_sc_async_cancel(inst);
+  return;
+ }
  iris_sc_v4l2_drain_cancel(inst);
  /* Serialize the final queue_work against close/abort before draining it. */
  spin_lock_irqsave(&inst->sc_frame_lock, flags);

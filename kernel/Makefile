@@ -2,6 +2,7 @@ qcom-iris-book-s-objs += iris_sc8180x.o \
              iris_sc8180x_boot.o \
              iris_sc8180x_bridge.o \
              iris_sc8180x_async.o \
+             iris_sc8180x_enc.o \
              iris_sc8180x_source.o \
              iris_sc8180x_drain.o \
              iris_buffer.o \

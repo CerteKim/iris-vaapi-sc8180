@@ -18,6 +18,7 @@
 #include "iris_power.h"
 #include "iris_sc8180x_boot.h"
 #include "iris_sc8180x_async.h"
+#include "iris_sc8180x_enc.h"
 
 /*
  * On SM8150 Venus (VIDEO.IR.1.2) the firmware validates OUTPUT/OUTPUT2
@@ -246,6 +247,10 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 	core = inst->core;
 	f = V4L2_TYPE_IS_OUTPUT(q->type) ? inst->fmt_src : inst->fmt_dst;
 	if (core->sc8180x_host_buffers) {
+		if (inst->domain == ENCODER) {
+			ret = iris_sc_enc_queue_setup(inst, q, num_buffers, num_planes, sizes);
+			goto unlock;
+		}
 		ret = iris_host_queue_setup(inst, q, num_buffers, num_planes, sizes);
 		if (!ret && core->sc8180x_v4l2_sessions)
 			ret = iris_hfi_session_open(inst);
@@ -431,7 +436,13 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 
 	inst = vb2_get_drv_priv(q);
 	if (inst->core->sc8180x_host_buffers) {
-		bool cap_only_drc = inst->core->sc8180x_reorder &&
+		bool cap_only_drc;
+
+		if (inst->domain == ENCODER) {
+			iris_sc_enc_stop_streaming(inst, q);
+			return;
+		}
+		cap_only_drc = inst->core->sc8180x_reorder &&
 				    V4L2_TYPE_IS_CAPTURE(q->type) &&
 				    vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx));
 
