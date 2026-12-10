@@ -173,14 +173,11 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	int ret;
 
 	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-	src_vq->io_modes = inst->core->sc8180x_host_buffers ? VB2_MMAP : VB2_MMAP | VB2_DMABUF;
+	src_vq->io_modes = (inst->core->sc8180x_host_buffers && inst->domain != ENCODER) ?
+			   VB2_MMAP : (VB2_MMAP | VB2_DMABUF);
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src_vq->ops = inst->core->iris_vb2_ops;
 	src_vq->mem_ops = &vb2_dma_contig_memops;
-	if (IS_REACHABLE(CONFIG_VIDEOBUF2_VMALLOC) &&
-	    inst->core->sc8180x_host_buffers && inst->core->sc8180x_reorder &&
-	    inst->domain == ENCODER)
-		src_vq->mem_ops = &vb2_vmalloc_memops;
 	src_vq->drv_priv = inst;
 	src_vq->buf_struct_size = sizeof(struct iris_buffer);
 	src_vq->min_reqbufs_allocation = MIN_BUFFERS;

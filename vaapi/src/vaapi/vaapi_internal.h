@@ -19,6 +19,7 @@
 #include <va/va_drmcommon.h>
 
 #include "decode/decode.h"
+#include "encode/encode.h"
 #include "platform/platform.h"
 #include "codec/codec.h"
 
@@ -51,13 +52,13 @@
 #define DRM_FORMAT_GR1616	0x32335247	/* 'GR32' */
 #endif
 
-#define VPU_VAAPI_VERSION	"0.2.0"
+#define VPU_VAAPI_VERSION	"0.4.0"
 #define VPU_PUBLIC	__attribute__((visibility("default")))
 
 /* vtable needs a little state to hand out ids */
-#define VPU_MAX_ENGINES	8
+#define VPU_MAX_ENGINES	16
 #define VPU_MAX_CONFIGS	32
-#define VPU_NUM_ENTRYPOINTS	1
+#define VPU_NUM_ENTRYPOINTS	2
 
 /* Per-surface tracing is chatty and the GPU process inherits this stderr;
  * opt in with VPU_VAAPI_DEBUG=1. */
@@ -68,11 +69,14 @@ int vpu_va_dbg_enabled(void);
 struct vpu_config {
 	VAConfigID id;
 	VAProfile profile;
+	VAEntrypoint entrypoint;
+	uint32_t rc_mode;
 };
 
 struct vpu_engine {
 	VAContextID ctx_id;
 	struct vpu_decode_ctx *dec;
+	struct vpu_encode_ctx *enc;
 	VASurfaceID target;
 };
 

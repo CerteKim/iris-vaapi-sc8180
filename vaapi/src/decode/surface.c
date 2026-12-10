@@ -1315,7 +1315,7 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 {
 	struct vpu_surface *s;
 	unsigned int size, pitch = surface_pitch(width, fourcc), aligned_h = ALIGN_TO(height, 32);
-	int heap, bfd = -1, prewarmed = 0;
+	int heap, bfd = -1, prewarmed = 0, is_dmabuf = 1;
 	void *map = MAP_FAILED;
 
 	if (!t || t->n >= VPU_MAX_SURFACES)
@@ -1352,6 +1352,7 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 			"using memfd backing (not GPU-importable)\n",
 			strerror(errno));
 		bfd = memfd_alloc(size);
+		is_dmabuf = 0;
 		}
 	}
 	if (bfd < 0) {
@@ -1368,6 +1369,7 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 	}
 
 	s = &t->s[t->n++];
+	memset(s, 0, sizeof(*s));
 	s->id = id;
 	s->bfd = bfd;
 	s->bmap = map;
@@ -1375,18 +1377,105 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 	s->sw = width;
 	s->sh = height;
 	s->fourcc = fourcc;
-	s->decoded = 0;
-	s->queued = 0;
-	s->exported = 0;
+	s->is_dmabuf = is_dmabuf;
 	s->initialized = prewarmed;
-	s->write_started = 0;
-	s->fence_token = 0;
-	s->generation = 0;
 	s->epoch = t->epoch;
 	s->backing_serial = __atomic_add_fetch(&g_buffer_serial, 1,
 					       __ATOMIC_RELAXED);
-	s->owner = NULL;
 	return 0;
+}
+
+int
+vpu_surfaces_import_dmabuf(struct vpu_surfaces *t, VASurfaceID id,
+			   unsigned int width, unsigned int height,
+			   unsigned int fourcc, int fd, unsigned int size,
+			   unsigned int pitch0, unsigned int offset0,
+			   unsigned int pitch1, unsigned int offset1,
+			   uint64_t modifier)
+{
+	struct vpu_surface *s;
+	int dup_fd;
+
+	if (!t || fd < 0 || !width || !height || !size)
+		return -1;
+	if (vpu_sc8180x_reorder())
+		pthread_mutex_lock(&t->owner_mutex);
+	if (t->n >= VPU_MAX_SURFACES) {
+		if (vpu_sc8180x_reorder())
+			pthread_mutex_unlock(&t->owner_mutex);
+		return -1;
+	}
+	dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	if (dup_fd < 0) {
+		if (vpu_sc8180x_reorder())
+			pthread_mutex_unlock(&t->owner_mutex);
+		return -1;
+	}
+	s = &t->s[t->n++];
+	memset(s, 0, sizeof(*s));
+	s->id = id;
+	s->bfd = dup_fd;
+	s->bmap = NULL;
+	s->bsize = size;
+	s->sw = width;
+	s->sh = height;
+	s->fourcc = fourcc;
+	s->external = 1;
+	s->is_dmabuf = 1;
+	s->ext_pitch[0] = pitch0;
+	s->ext_offset[0] = offset0;
+	s->ext_pitch[1] = pitch1 ? pitch1 : pitch0;
+	s->ext_offset[1] = offset1;
+	s->ext_modifier = modifier;
+	s->initialized = 1;
+	s->decoded = 1;
+	s->epoch = t->epoch;
+	s->backing_serial = __atomic_add_fetch(&g_buffer_serial, 1,
+					       __ATOMIC_RELAXED);
+	if (vpu_sc8180x_reorder())
+		pthread_mutex_unlock(&t->owner_mutex);
+	return 0;
+}
+
+int
+vpu_surfaces_get_encode_info(struct vpu_surfaces *t, VASurfaceID id,
+			     struct vpu_surface_encode_info *out)
+{
+	int i;
+
+	if (!t || !out)
+		return -1;
+	for (i = 0; i < t->n; i++) {
+		struct vpu_surface *s = &t->s[i];
+		unsigned int pitch, w, h;
+
+		if (s->id != id)
+			continue;
+		memset(out, 0, sizeof(*out));
+		out->fd = s->bfd;
+		out->is_dmabuf = s->is_dmabuf;
+		out->map = s->bmap;
+		out->size = s->bsize;
+		out->width = s->sw;
+		out->height = s->sh;
+		out->fourcc = s->fourcc;
+		if (s->external) {
+			out->pitch[0] = s->ext_pitch[0];
+			out->offset[0] = s->ext_offset[0];
+			out->pitch[1] = s->ext_pitch[1];
+			out->offset[1] = s->ext_offset[1];
+			out->modifier = s->ext_modifier;
+		} else {
+			surface_layout(s, &pitch, &w, &h);
+			out->pitch[0] = pitch;
+			out->offset[0] = 0;
+			out->pitch[1] = pitch;
+			out->offset[1] = pitch * h;
+			out->modifier = 0;
+		}
+		return 0;
+	}
+	return -1;
 }
 
 int
@@ -1424,7 +1513,8 @@ vpu_surfaces_free(struct vpu_surfaces *t, VASurfaceID id)
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
 			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));
-		munmap(s->bmap, s->bsize);
+		if (s->bmap && s->bmap != MAP_FAILED)
+			munmap(s->bmap, s->bsize);
 		close(s->bfd);
 		if (s->owner)
 			pthread_mutex_unlock(&s->owner->mutex);

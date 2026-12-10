@@ -66,7 +66,8 @@ DECODE_OBJ = $(BUILD)/decode.o
 SURFACE_OBJ = $(BUILD)/decode_surface.o
 VK_CAPTURE_OBJ = $(BUILD)/decode_vk_capture.o
 STREAM_OBJ = $(BUILD)/decode_stream.o
-DECODE_OBJS = $(DECODE_OBJ) $(SURFACE_OBJ) $(VK_CAPTURE_OBJ) $(STREAM_OBJ)
+ENCODE_OBJ = $(BUILD)/encode.o
+DECODE_OBJS = $(DECODE_OBJ) $(SURFACE_OBJ) $(VK_CAPTURE_OBJ) $(STREAM_OBJ) $(ENCODE_OBJ)
 DECODE_DEPS = src/decode/decode.h src/decode/decode_internal.h src/codec/types.h \
 	src/platform/platform.h src/codec/codec.h src/vk_copy.h src/gles_copy.h
 
@@ -78,7 +79,7 @@ VAAPI_BUFFER_OBJ = $(BUILD)/vaapi_buffer.o
 VAAPI_DECODE_OBJ = $(BUILD)/vaapi_decode.o
 VAAPI_OBJS = $(VAAPI_CORE_OBJ) $(VAAPI_CONFIG_OBJ) $(VAAPI_SURFACE_OBJ) \
 	$(VAAPI_IMAGE_OBJ) $(VAAPI_BUFFER_OBJ) $(VAAPI_DECODE_OBJ)
-VAAPI_DEPS = src/vaapi/vaapi_internal.h src/decode/decode.h \
+VAAPI_DEPS = src/vaapi/vaapi_internal.h src/decode/decode.h src/encode/encode.h \
 	src/codec/codec.h src/platform/platform.h
 
 $(DRIVER): $(VAAPI_OBJS) $(DECODE_OBJS) $(PLATFORM_OBJS) $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(HEVC_REWRITE_OBJ) $(VK_COPY_OBJ) $(GLES_COPY_OBJ)
@@ -112,6 +113,10 @@ $(VAAPI_DECODE_OBJ): src/vaapi/vaapi_decode.c $(VAAPI_DEPS)
 $(DECODE_OBJ): src/decode/decode.c $(DECODE_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/decode/decode.c
+
+$(ENCODE_OBJ): src/encode/encode.c src/encode/encode.h src/decode/decode.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/encode/encode.c
 
 $(SURFACE_OBJ): src/decode/surface.c $(DECODE_DEPS)
 	@mkdir -p $(BUILD)

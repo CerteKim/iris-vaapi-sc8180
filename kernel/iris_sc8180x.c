@@ -181,7 +181,7 @@ static ssize_t preflight_show(struct device *dev, struct device_attribute *attr,
 			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
 			  sc_bringup == 115 && iris_sc_cpu_output2_supported(),
 			  sc_bringup == 115 && iris_sc_ubwc_output_supported(),
-			  sc_bringup == 115 ? 8u : 1u,
+			  sc_bringup == 115 ? 16u : 1u,
 			  sc_bringup == 115 && sc->video_enc != NULL,
 			  sc_test_vpx == 8 ? ",vp8" : sc_test_vpx == 9 ? ",vp9" :
 			  sc_test_vpx == 10 ? ",vp8,vp9" : "",

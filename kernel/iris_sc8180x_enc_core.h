@@ -16,11 +16,16 @@
 #define SC_ENC_READY_CAP	16u
 #define SC_ENC_MAX_INT_BYTES	(128u * 1024u * 1024u)
 #define SC_ENC_MAX_BUF_BYTES	(64u * 1024u * 1024u)
+#define SC_ENC_IOVA_MIN		0x25800000u
+#define SC_ENC_IOVA_MAX		0xdf000000u
 
 #define SC_ENC_IN_TAG_BASE	0x1000u
 #define SC_ENC_OUT_TAG_BASE	0x2000u
 #define SC_ENC_EOS_TAG_BASE	0x70000000u
 
+#ifndef HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME
+#define HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME	0x2006004u
+#endif
 #ifndef HFI_BUFFERFLAG_SYNCFRAME
 #define HFI_BUFFERFLAG_SYNCFRAME	0x00000020u
 #endif
@@ -33,8 +38,10 @@
 
 struct sc_enc_dma_buf {
 	void *cpu;
+	struct sg_table *sgt;
 	dma_addr_t iova;
 	u32 size;
+	enum dma_data_direction dir;
 };
 
 struct sc_enc_state {
@@ -50,6 +57,9 @@ struct sc_enc_state {
 	u32 out_count, out_buf_size;
 	struct sc_enc_dma_buf in_bufs[SC_ENC_MAX_IN];
 	struct sc_enc_dma_buf out_bufs[SC_ENC_MAX_OUT];
+	struct vb2_v4l2_buffer *in_vbs[SC_ENC_MAX_IN];
+	u64 zero_copy_frames;
+	u64 repack_frames;
 
 	/* Optional secure non-pixel (0x2304, VMID_CP_NON_PIXEL) PERSIST/ARP buffer */
 	void *sec_persist_cpu;
@@ -218,7 +228,16 @@ static int sc_enc_alloc_sec_persist(struct sc8180x_boot *b, struct sc8180x_sessi
 	if (!cpu)
 		return -ENOMEM;
 	memset(cpu, 0, alloc_sz);
-	wmb();
+	/* Venus is non-coherent: clean CPU cache lines to DRAM (PoC) before
+	 * assigning the pages to CP_NON_PIXEL, otherwise CVP reads stale DRAM
+	 * contents instead of the zeroed PERSIST header and faults. */
+	{
+		dma_addr_t flush_dma = dma_map_single(b->core.dev, cpu, alloc_sz,
+						      DMA_TO_DEVICE);
+		if (!dma_mapping_error(b->core.dev, flush_dma))
+			dma_unmap_single(b->core.dev, flush_dma, alloc_sz,
+					 DMA_TO_DEVICE);
+	}
 	phys = virt_to_phys(cpu);
 
 	e->sec_persist_cpu = cpu;
@@ -258,6 +277,49 @@ static int sc_enc_alloc_sec_persist(struct sc8180x_boot *b, struct sc8180x_sessi
 	return 0;
 }
 
+static int sc_enc_alloc_cached_buf(struct device *dev, struct sc_enc_dma_buf *buf,
+				   u32 size, enum dma_data_direction dir)
+{
+	size_t aligned = PAGE_ALIGN(size);
+	struct sg_table *sgt;
+	dma_addr_t iova;
+	void *cpu;
+
+	if (buf->cpu)
+		return 0;
+	sgt = dma_alloc_noncontiguous(dev, aligned, dir, GFP_KERNEL, 0);
+	if (!sgt)
+		return -ENOMEM;
+	iova = sg_dma_address(sgt->sgl);
+	if (sgt->nents != 1 || sg_dma_len(sgt->sgl) < aligned ||
+	    iova < SC_ENC_IOVA_MIN || iova > SC_ENC_IOVA_MAX - aligned) {
+		dma_free_noncontiguous(dev, aligned, sgt, dir);
+		return -ENOMEM;
+	}
+	cpu = dma_vmap_noncontiguous(dev, aligned, sgt);
+	if (!cpu) {
+		dma_free_noncontiguous(dev, aligned, sgt, dir);
+		return -ENOMEM;
+	}
+	flush_kernel_vmap_range(cpu, aligned);
+	dma_sync_sgtable_for_device(dev, sgt, dir);
+	buf->cpu = cpu;
+	buf->sgt = sgt;
+	buf->iova = iova;
+	buf->size = aligned;
+	buf->dir = dir;
+	return 0;
+}
+
+static void sc_enc_free_cached_buf(struct device *dev, struct sc_enc_dma_buf *buf)
+{
+	if (!buf->cpu)
+		return;
+	dma_vunmap_noncontiguous(dev, buf->cpu);
+	dma_free_noncontiguous(dev, buf->size, buf->sgt, buf->dir);
+	*buf = (struct sc_enc_dma_buf){};
+}
+
 static void sc_enc_free_dma(struct sc8180x_boot *b, struct sc8180x_session *s)
 {
 	struct sc_enc_state *e = s ? s->enc : NULL;
@@ -266,18 +328,10 @@ static void sc_enc_free_dma(struct sc8180x_boot *b, struct sc8180x_session *s)
 	if (!e)
 		return;
 	sc_enc_free_sec_persist(b, e);
-	for (i = 0; i < SC_ENC_MAX_IN; i++) {
-		if (e->in_bufs[i].cpu)
-			dma_free_coherent(b->core.dev, e->in_bufs[i].size,
-					  e->in_bufs[i].cpu, e->in_bufs[i].iova);
-		e->in_bufs[i] = (struct sc_enc_dma_buf){};
-	}
-	for (i = 0; i < SC_ENC_MAX_OUT; i++) {
-		if (e->out_bufs[i].cpu)
-			dma_free_coherent(b->core.dev, e->out_bufs[i].size,
-					  e->out_bufs[i].cpu, e->out_bufs[i].iova);
-		e->out_bufs[i] = (struct sc_enc_dma_buf){};
-	}
+	for (i = 0; i < SC_ENC_MAX_IN; i++)
+		sc_enc_free_cached_buf(b->core.dev, &e->in_bufs[i]);
+	for (i = 0; i < SC_ENC_MAX_OUT; i++)
+		sc_enc_free_cached_buf(b->core.dev, &e->out_bufs[i]);
 	kfree(e);
 	s->enc = NULL;
 }
@@ -381,6 +435,7 @@ static int sc_enc_rx_bufreq(struct sc8180x_boot *b, struct sc8180x_session *s, c
 static int sc_enc_rx_ebd(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *reply)
 {
 	struct sc_enc_state *e = s->enc;
+	struct vb2_v4l2_buffer *done_vb = NULL;
 	unsigned long flags;
 	u32 err, tag, addr, slot;
 	bool stopping = READ_ONCE(s->cmd_expected) == HFI_MSG_SESSION_STOP;
@@ -415,6 +470,8 @@ static int sc_enc_rx_ebd(struct sc8180x_boot *b, struct sc8180x_session *s, cons
 		for (slot = 0; slot < e->in_count; slot++) {
 			if ((e->in_busy_mask & BIT(slot)) && e->in_tags[slot] == tag) {
 				e->in_busy_mask &= ~BIT(slot);
+				done_vb = e->in_vbs[slot];
+				e->in_vbs[slot] = NULL;
 				e->in_acked++;
 				matched = true;
 				break;
@@ -434,6 +491,8 @@ static int sc_enc_rx_ebd(struct sc8180x_boot *b, struct sc8180x_session *s, cons
 	}
 	spin_unlock_irqrestore(&s->pipe_lock, flags);
 
+	if (done_vb)
+		v4l2_m2m_buf_done(done_vb, stopping ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 	if (!stopping)
 		iris_sc_enc_wake(s->inst);
 	return 0;
@@ -572,7 +631,6 @@ static int sc_enc_send_prop(struct sc8180x_boot *b, struct sc8180x_session *s,
 	if (!ret)
 		ret = sc_wait_cmd_consumed(b, s, target_widx);
 	if (!ret) {
-		msleep(10);
 		ret = READ_ONCE(b->irq_error);
 		if (!ret && READ_ONCE(s->failed))
 			ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
@@ -913,22 +971,17 @@ static int sc_enc_alloc_rings(struct sc8180x_boot *b, struct sc8180x_session *s)
 	struct iris_core *c = &b->core;
 	struct sc_enc_state *e = s->enc;
 	unsigned int i;
+	int ret;
 
-	for (i = 0; i < e->in_count; i++) {
-		e->in_bufs[i].size = e->in_buf_size;
-		e->in_bufs[i].cpu = dma_alloc_coherent(c->dev, e->in_buf_size,
-						       &e->in_bufs[i].iova, GFP_KERNEL);
-		if (!e->in_bufs[i].cpu || e->in_bufs[i].iova < 0x25800000 ||
-		    e->in_bufs[i].iova > 0xdf000000 - e->in_buf_size)
-			return -ENOMEM;
-	}
+	/* Input buffers are allocated lazily on repack fallback; zero-copy
+	 * DMA-BUF / aligned MMAP sessions submit vb2 IOVAs directly without
+	 * allocating duplicate input ring buffers. Output ring uses cacheable
+	 * DMA_FROM_DEVICE pages for fast CPU bitstream reads at up to 160 Mbps. */
 	for (i = 0; i < e->out_count; i++) {
-		e->out_bufs[i].size = e->out_buf_size;
-		e->out_bufs[i].cpu = dma_alloc_coherent(c->dev, e->out_buf_size,
-							&e->out_bufs[i].iova, GFP_KERNEL);
-		if (!e->out_bufs[i].cpu || e->out_bufs[i].iova < 0x25800000 ||
-		    e->out_bufs[i].iova > 0xdf000000 - e->out_buf_size)
-			return -ENOMEM;
+		ret = sc_enc_alloc_cached_buf(c->dev, &e->out_bufs[i],
+					      e->out_buf_size, DMA_BIDIRECTIONAL);
+		if (ret)
+			return ret;
 	}
 	return 0;
 }
@@ -1058,6 +1111,7 @@ int iris_sc_enc_session_open(struct iris_inst *inst)
 	}
 
 	s->sid = inst->session_id;
+	s->enc_fps = fps;
 	e->hfi_codec = hfi_codec;
 	e->width = w;
 	e->height = h;
@@ -1184,6 +1238,27 @@ err_free:
 	return ret;
 }
 
+void iris_sc_enc_drain_in_vbs(struct iris_inst *inst)
+{
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	struct sc_enc_state *e = (s && s->is_encoder) ? s->enc : NULL;
+	unsigned long flags;
+	unsigned int i;
+
+	if (!e)
+		return;
+	for (i = 0; i < SC_ENC_MAX_IN; i++) {
+		struct vb2_v4l2_buffer *vb;
+
+		spin_lock_irqsave(&s->pipe_lock, flags);
+		vb = e->in_vbs[i];
+		e->in_vbs[i] = NULL;
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		if (vb)
+			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+	}
+}
+
 static int sc_enc_session_close_locked(struct sc8180x_boot *b, struct sc8180x_session *s,
 				       struct iris_inst *inst)
 {
@@ -1199,11 +1274,14 @@ static int sc_enc_session_close_locked(struct sc8180x_boot *b, struct sc8180x_se
 		s->dma_release_ready = true;
 		WRITE_ONCE(b->session_rounds, b->session_rounds + 1);
 	}
-	if (e)
+	if (e) {
+		iris_sc_enc_drain_in_vbs(inst);
 		dev_info(b->core.dev,
-			 "SC8180X ENC summary sid=%u codec=%#x %ux%u in=%llu/%llu out=%llu/%llu ret=%d\n",
-			 inst->session_id, e->hfi_codec, e->width, e->height,
-			 e->in_submitted, e->in_acked, e->out_received, e->out_delivered, ret);
+			 "SC8180X ENC summary sid=%u codec=%#x %ux%u@%u in=%llu/%llu(zc=%llu,cp=%llu) out=%llu/%llu ret=%d\n",
+			 inst->session_id, e->hfi_codec, e->width, e->height, e->fps,
+			 e->in_submitted, e->in_acked, e->zero_copy_frames, e->repack_frames,
+			 e->out_received, e->out_delivered, ret);
+	}
 	return ret;
 }
 
@@ -1280,18 +1358,25 @@ static int sc_enc_copy_nv12(struct sc_enc_state *e, void *dst_buf, const void *s
 	return 0;
 }
 
-int iris_sc_enc_submit_frame(struct iris_inst *inst, const void *src, u32 bytesused,
-			     u32 src_w, u32 src_h, u32 src_stride, u64 timestamp_ns)
+int iris_sc_enc_submit_frame(struct iris_inst *inst, struct vb2_v4l2_buffer *src_vb,
+			     const void *src_vaddr, dma_addr_t src_iova,
+			     u32 src_plane_size, u32 bytesused,
+			     u32 src_w, u32 src_h, u32 src_stride,
+			     u64 timestamp_ns, bool *held_out)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
 	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
 	struct sc_enc_state *e;
 	struct hfi_session_empty_buffer_uncompressed_pkt pkt = {};
 	unsigned long flags;
+	dma_addr_t pkt_iova;
 	u32 slot = SC_ENC_MAX_IN, tag = 0;
 	u64 ts_us = div_u64(timestamp_ns, 1000u);
+	bool zero_copy;
 	int ret;
 
+	if (held_out)
+		*held_out = false;
 	if (!s || !s->is_encoder || !s->enc)
 		return -EIO;
 	e = s->enc;
@@ -1303,6 +1388,17 @@ int iris_sc_enc_submit_frame(struct iris_inst *inst, const void *src, u32 bytesu
 		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
 	}
 
+	/* Zero-copy whenever the vb2 buffer already has a valid Venus IOVA and
+	 * Venus-aligned NV12 layout (stride == ALIGN(w,128), size >= yuv_size).
+	 * This covers VA-API DMA-BUF imports and aligned MMAP buffers without
+	 * any CPU copy. Packed MMAP frames (e.g. ffmpeg 1920x1080) repack into
+	 * lazy-allocated cacheable DMA_TO_DEVICE pages. */
+	zero_copy = src_vb && src_iova >= SC_ENC_IOVA_MIN &&
+		    src_iova <= SC_ENC_IOVA_MAX - e->in_buf_size &&
+		    src_plane_size >= e->in_buf_size &&
+		    src_w == e->width && src_h == e->height &&
+		    src_stride == e->stride && bytesused >= e->yuv_size;
+
 	spin_lock_irqsave(&s->pipe_lock, flags);
 	for (slot = 0; slot < e->in_count; slot++) {
 		if (!(e->in_busy_mask & BIT(slot))) {
@@ -1310,6 +1406,7 @@ int iris_sc_enc_submit_frame(struct iris_inst *inst, const void *src, u32 bytesu
 			tag = SC_ENC_IN_TAG_BASE + e->in_seq * SC_ENC_MAX_IN + slot;
 			e->in_seq++;
 			e->in_tags[slot] = tag;
+			e->in_vbs[slot] = zero_copy ? src_vb : NULL;
 			break;
 		}
 	}
@@ -1320,16 +1417,35 @@ int iris_sc_enc_submit_frame(struct iris_inst *inst, const void *src, u32 bytesu
 		return -EAGAIN;
 	}
 
-	ret = sc_enc_copy_nv12(e, e->in_bufs[slot].cpu, src, bytesused,
-			       src_w, src_h, src_stride);
-	if (ret) {
-		spin_lock_irqsave(&s->pipe_lock, flags);
-		e->in_busy_mask &= ~BIT(slot);
-		spin_unlock_irqrestore(&s->pipe_lock, flags);
-		mutex_unlock(&s->lock);
-		return ret;
+	if (zero_copy) {
+		pkt_iova = src_iova;
+		dma_wmb();
+	} else {
+		if (!src_vaddr) {
+			ret = -EINVAL;
+		} else {
+			ret = sc_enc_alloc_cached_buf(b->core.dev, &e->in_bufs[slot],
+						      e->in_buf_size, DMA_TO_DEVICE);
+		}
+		if (!ret) {
+			dma_sync_sgtable_for_cpu(b->core.dev, e->in_bufs[slot].sgt,
+						 DMA_TO_DEVICE);
+			ret = sc_enc_copy_nv12(e, e->in_bufs[slot].cpu, src_vaddr,
+					       bytesused, src_w, src_h, src_stride);
+		}
+		if (ret) {
+			spin_lock_irqsave(&s->pipe_lock, flags);
+			e->in_busy_mask &= ~BIT(slot);
+			e->in_vbs[slot] = NULL;
+			spin_unlock_irqrestore(&s->pipe_lock, flags);
+			mutex_unlock(&s->lock);
+			return ret;
+		}
+		flush_kernel_vmap_range(e->in_bufs[slot].cpu, e->yuv_size);
+		dma_sync_sgtable_for_device(b->core.dev, e->in_bufs[slot].sgt,
+					    DMA_TO_DEVICE);
+		pkt_iova = e->in_bufs[slot].iova;
 	}
-	dma_wmb();
 
 	pkt.shdr.hdr.size = sizeof(pkt);
 	pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_EMPTY_BUFFER;
@@ -1342,12 +1458,13 @@ int iris_sc_enc_submit_frame(struct iris_inst *inst, const void *src, u32 bytesu
 	pkt.filled_len = e->yuv_size;
 	pkt.offset = 0;
 	pkt.input_tag = tag;
-	pkt.packet_buffer = lower_32_bits(e->in_bufs[slot].iova);
+	pkt.packet_buffer = lower_32_bits(pkt_iova);
 
 	if (!e->in_submitted)
 		dev_info(b->core.dev,
-			 "SC8180X ENC first ETB sid=%u slot=%u iova=%#x alloc=%u filled=%u ts_us=%llu\n",
-			 s->sid, slot, pkt.packet_buffer, pkt.alloc_len, pkt.filled_len, ts_us);
+			 "SC8180X ENC first ETB sid=%u slot=%u zc=%u iova=%#x alloc=%u filled=%u ts_us=%llu\n",
+			 s->sid, slot, zero_copy ? 1u : 0u, pkt.packet_buffer,
+			 pkt.alloc_len, pkt.filled_len, ts_us);
 
 	mutex_lock(&b->core.lock);
 	ret = iris_hfi_queue_cmd_write_locked(&b->core, &pkt, sizeof(pkt));
@@ -1356,13 +1473,20 @@ int iris_sc_enc_submit_frame(struct iris_inst *inst, const void *src, u32 bytesu
 	if (ret) {
 		spin_lock_irqsave(&s->pipe_lock, flags);
 		e->in_busy_mask &= ~BIT(slot);
+		e->in_vbs[slot] = NULL;
 		spin_unlock_irqrestore(&s->pipe_lock, flags);
 		sc_session_fault(b, s, ret);
 	} else {
 		spin_lock_irqsave(&s->pipe_lock, flags);
 		e->in_submitted++;
+		if (zero_copy)
+			e->zero_copy_frames++;
+		else
+			e->repack_frames++;
 		spin_unlock_irqrestore(&s->pipe_lock, flags);
 		WRITE_ONCE(b->frame_inputs, b->frame_inputs + 1);
+		if (held_out)
+			*held_out = zero_copy;
 	}
 	mutex_unlock(&s->lock);
 	return ret;
@@ -1410,6 +1534,17 @@ int iris_sc_enc_submit_eos(struct iris_inst *inst)
 	e->eos_tag = tag;
 	e->eos_sent = true;
 	spin_unlock_irqrestore(&s->pipe_lock, flags);
+
+	ret = sc_enc_alloc_cached_buf(b->core.dev, &e->in_bufs[slot],
+				      e->in_buf_size, DMA_TO_DEVICE);
+	if (ret) {
+		spin_lock_irqsave(&s->pipe_lock, flags);
+		e->in_busy_mask &= ~BIT(slot);
+		e->eos_sent = false;
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		mutex_unlock(&s->lock);
+		return ret;
+	}
 
 	pkt.shdr.hdr.size = sizeof(pkt);
 	pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_EMPTY_BUFFER;
@@ -1464,7 +1599,10 @@ int iris_sc_enc_pop_output(struct iris_inst *inst, void *dst, u32 dst_size,
 		    info->slot >= e->out_count ||
 		    (u64)info->offset + info->filled_len > e->out_bufs[info->slot].size)
 			return -EOVERFLOW;
-		dma_rmb();
+		dma_sync_sgtable_for_cpu(b->core.dev, e->out_bufs[info->slot].sgt,
+					 DMA_BIDIRECTIONAL);
+		invalidate_kernel_vmap_range(e->out_bufs[info->slot].cpu,
+					     PAGE_ALIGN(info->offset + info->filled_len));
 		memcpy(dst, (const u8 *)e->out_bufs[info->slot].cpu + info->offset,
 		       info->filled_len);
 	}
@@ -1500,6 +1638,10 @@ int iris_sc_enc_requeue_output(struct iris_inst *inst, u32 slot)
 	e->out_tags[slot] = tag;
 	e->out_in_fw_mask |= BIT(slot);
 	spin_unlock_irqrestore(&s->pipe_lock, flags);
+
+	flush_kernel_vmap_range(e->out_bufs[slot].cpu, e->out_bufs[slot].size);
+	dma_sync_sgtable_for_device(b->core.dev, e->out_bufs[slot].sgt,
+				    DMA_BIDIRECTIONAL);
 
 	pkt[0] = 44;
 	pkt[1] = HFI_CMD_SESSION_FILL_BUFFER;
@@ -1537,6 +1679,86 @@ void iris_sc_enc_fault(struct iris_inst *inst, int error)
 		sc_session_fault(b, s, error);
 	else
 		iris_sc_enc_wake(inst);
+}
+
+int iris_sc_enc_set_bitrate(struct iris_inst *inst, u32 bitrate)
+{
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	u32 pkt[7];
+	int ret;
+
+	if (!s || !s->is_encoder || !s->enc || !inst->hfi_session_opened)
+		return 0;
+	if (bitrate < 32000u)
+		bitrate = 32000u;
+
+	pkt[0] = sizeof(pkt);
+	pkt[1] = HFI_CMD_SESSION_SET_PROPERTY;
+	pkt[2] = s->sid;
+	pkt[3] = 1;
+	pkt[4] = HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE;
+	pkt[5] = bitrate;
+	pkt[6] = 0;
+
+	mutex_lock(&b->core.lock);
+	ret = iris_hfi_queue_cmd_write_locked(&b->core, pkt, sizeof(pkt));
+	mutex_unlock(&b->core.lock);
+	return ret;
+}
+
+int iris_sc_enc_set_framerate(struct iris_inst *inst, u32 fps)
+{
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	u32 pkt[7];
+	int ret;
+
+	if (!s || !s->is_encoder || !s->enc || !inst->hfi_session_opened || !fps)
+		return 0;
+	WRITE_ONCE(s->enc->fps, fps);
+	WRITE_ONCE(s->enc_fps, fps);
+
+	pkt[0] = sizeof(pkt);
+	pkt[1] = HFI_CMD_SESSION_SET_PROPERTY;
+	pkt[2] = s->sid;
+	pkt[3] = 1;
+	pkt[4] = HFI_PROPERTY_CONFIG_FRAME_RATE;
+	pkt[5] = HFI_BUFFER_OUTPUT;
+	pkt[6] = fps << 16;
+
+	mutex_lock(&b->core.lock);
+	ret = iris_hfi_queue_cmd_write_locked(&b->core, pkt, sizeof(pkt));
+	mutex_unlock(&b->core.lock);
+
+	if (!ret) {
+		mutex_lock(&b->session_lock);
+		sc_recalc_perf(b, "enc-fps");
+		mutex_unlock(&b->session_lock);
+	}
+	return ret;
+}
+
+int iris_sc_enc_request_sync_frame(struct iris_inst *inst)
+{
+	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	u32 pkt[5];
+	int ret;
+
+	if (!s || !s->is_encoder || !s->enc || !inst->hfi_session_opened)
+		return 0;
+
+	pkt[0] = sizeof(pkt);
+	pkt[1] = HFI_CMD_SESSION_SET_PROPERTY;
+	pkt[2] = s->sid;
+	pkt[3] = 1;
+	pkt[4] = HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME;
+
+	mutex_lock(&b->core.lock);
+	ret = iris_hfi_queue_cmd_write_locked(&b->core, pkt, sizeof(pkt));
+	mutex_unlock(&b->core.lock);
+	return ret;
 }
 
 #endif

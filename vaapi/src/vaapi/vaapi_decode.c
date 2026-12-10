@@ -5,17 +5,6 @@
 #include "vaapi_internal.h"
 #include "sc8180x_bringup.h"
 
-static struct vpu_decode_ctx *
-vpu_context_engine(struct vpu_drv_data *dd, VAContextID context_id)
-{
-	int i;
-
-	for (i = 0; i < dd->n_engines; i++)
-		if (dd->engines[i].ctx_id == context_id)
-			return dd->engines[i].dec;
-	return NULL;
-}
-
 static struct vpu_engine *
 vpu_context(struct vpu_drv_data *dd, VAContextID context_id)
 {
@@ -58,6 +47,24 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 	if (dd->n_engines >= VPU_MAX_ENGINES)
 		return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
 
+	if (cfg->entrypoint == VAEntrypointEncSlice) {
+		struct vpu_encode_ctx *enc = vpu_encode_create(cfg->profile,
+							       cfg->rc_mode,
+							       picture_width,
+							       picture_height, t);
+		if (!enc)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		dd->width = picture_width;
+		dd->height = picture_height;
+		dd->engines[dd->n_engines].ctx_id = ++dd->context_id;
+		dd->engines[dd->n_engines].dec = NULL;
+		dd->engines[dd->n_engines].enc = enc;
+		dd->engines[dd->n_engines].target = VA_INVALID_SURFACE;
+		dd->n_engines++;
+		*context_id = dd->context_id;
+		return VA_STATUS_SUCCESS;
+	}
+
 	/* Begin with a fresh engine. VP9 RenderPicture may later establish an
 	 * explicit dependency on a retired engine through reference surfaces.
 	 */
@@ -80,6 +87,7 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 	dd->height = picture_height;
 	dd->engines[dd->n_engines].ctx_id = ++dd->context_id;
 	dd->engines[dd->n_engines].dec = eng;
+	dd->engines[dd->n_engines].enc = NULL;
 	dd->engines[dd->n_engines].target = VA_INVALID_SURFACE;
 	dd->n_engines++;
 	*context_id = dd->context_id;
@@ -97,15 +105,14 @@ vpu_vaDestroyContext(VADriverContextP ctx, VAContextID context_id)
 	for (i = 0; i < dd->n_engines; i++) {
 		if (dd->engines[i].ctx_id != context_id)
 			continue;
-		/* VP9 inter-resolution changes can reference surviving surfaces.
-		 * Keep a bounded set of their engines until the references disappear
-		 * or a new context explicitly takes ownership.
-		 */
-		if (dd->n_retired_vp9 < VPU_MAX_ENGINES &&
-		    vpu_decode_retain_vp9(dd->engines[i].dec))
+		if (dd->engines[i].enc) {
+			vpu_encode_destroy(dd->engines[i].enc);
+		} else if (dd->n_retired_vp9 < VPU_MAX_ENGINES &&
+			   vpu_decode_retain_vp9(dd->engines[i].dec)) {
 			dd->retired_vp9[dd->n_retired_vp9++] = dd->engines[i].dec;
-		else
+		} else {
 			vpu_decode_destroy(dd->engines[i].dec);
+		}
 		dd->engines[i] = dd->engines[dd->n_engines - 1];
 		dd->n_engines--;
 		return VA_STATUS_SUCCESS;
@@ -118,15 +125,20 @@ vpu_vaBeginPicture(VADriverContextP ctx, VAContextID context_id,
 		    VASurfaceID render_target)
 {
 	struct vpu_drv_data *dd = ctx->pDriverData;
-	struct vpu_decode_ctx *eng;
+	struct vpu_engine *engine;
 
 	if (!dd)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	eng = vpu_context_engine(dd, context_id);
-	if (!eng)
+	engine = vpu_context(dd, context_id);
+	if (!engine)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	vpu_context(dd, context_id)->target = render_target;
-	return vpu_decode_begin(eng, render_target) ?
+	engine->target = render_target;
+	if (engine->enc)
+		return vpu_encode_begin(engine->enc, render_target) ?
+			VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
+	if (!engine->dec)
+		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	return vpu_decode_begin(engine->dec, render_target) ?
 		VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
 }
 
@@ -144,6 +156,19 @@ vpu_vaRenderPicture(VADriverContextP ctx, VAContextID context_id,
 	engine = vpu_context(dd, context_id);
 	if (!engine)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (engine->enc) {
+		for (i = 0; i < num_buffers; i++) {
+			int idx = vpu_find_buffer(dd, buffers[i]);
+
+			if (idx < 0)
+				return VA_STATUS_ERROR_INVALID_BUFFER;
+			if (vpu_encode_render(engine->enc, dd->buf_types[idx],
+					      dd->buf_data[idx], dd->buf_sizes[idx],
+					      dd->buf_num_elements[idx]))
+				return VA_STATUS_ERROR_INVALID_BUFFER;
+		}
+		return VA_STATUS_SUCCESS;
+	}
 	eng = engine->dec;
 
 	for (i = 0; i < num_buffers; i++) {
@@ -187,14 +212,25 @@ VAStatus
 vpu_vaEndPicture(VADriverContextP ctx, VAContextID context_id)
 {
 	struct vpu_drv_data *dd = ctx->pDriverData;
-	struct vpu_decode_ctx *eng;
+	struct vpu_engine *engine;
 
 	if (!dd)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	eng = vpu_context_engine(dd, context_id);
-	if (!eng)
+	engine = vpu_context(dd, context_id);
+	if (!engine)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	return vpu_decode_end(eng) ?
+	if (engine->enc) {
+		VABufferID cbid = vpu_encode_coded_buf_id(engine->enc);
+		int idx = vpu_find_buffer(dd, cbid);
+
+		if (idx < 0 || dd->buf_types[idx] != VAEncCodedBufferType)
+			return VA_STATUS_ERROR_INVALID_BUFFER;
+		return vpu_encode_end(engine->enc, cbid, dd->buf_data[idx]) ?
+			VA_STATUS_ERROR_ENCODING_ERROR : VA_STATUS_SUCCESS;
+	}
+	if (!engine->dec)
+		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	return vpu_decode_end(engine->dec) ?
 		VA_STATUS_ERROR_DECODING_ERROR : VA_STATUS_SUCCESS;
 }
 
@@ -207,6 +243,15 @@ vpu_vaSyncSurface(VADriverContextP ctx, VASurfaceID render_target)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 	if (!dd->surfs || !vpu_surfaces_valid(dd->surfs, render_target))
 		return VA_STATUS_ERROR_INVALID_SURFACE;
+	for (int i = 0; i < dd->n_engines; i++) {
+		if (!dd->engines[i].enc)
+			continue;
+		int er = vpu_encode_sync_surface(dd->engines[i].enc, render_target);
+
+		if (er)
+			return er == -ETIMEDOUT ? VA_STATUS_ERROR_TIMEDOUT :
+				VA_STATUS_ERROR_ENCODING_ERROR;
+	}
 	/* Route through the registry: the picture being synced may belong to
 	 * any live engine, and never-queued pool surfaces succeed without
 	 * draining anything. */

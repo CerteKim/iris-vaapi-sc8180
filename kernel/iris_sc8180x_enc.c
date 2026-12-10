@@ -4,6 +4,7 @@
 #include <linux/workqueue.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
 
 #include "iris_common.h"
@@ -20,6 +21,9 @@
 #define SC_ENC_CP_NP_MIN	0x01000000u
 #define SC_ENC_CP_NP_MAX	0x25800000u
 
+#ifndef HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME
+#define HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME	0x2006004u
+#endif
 #ifndef HFI_BUFFERFLAG_SYNCFRAME
 #define HFI_BUFFERFLAG_SYNCFRAME	0x00000020u
 #endif
@@ -59,10 +63,12 @@ bool iris_sc_enc_allow_cmd(const u32 *words, u32 pkt_size)
 		return pkt_size == 20 && words[3] == 1 &&
 		       words[4] == HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS;
 	case HFI_CMD_SESSION_SET_PROPERTY:
-		if (pkt_size < 24 || words[3] != 1)
+		if (pkt_size < 20 || words[3] != 1)
 			return false;
 		ptype = words[4];
 		switch (ptype) {
+		case HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME:
+			return pkt_size == 20;
 		case HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE:
 		case HFI_PROPERTY_PARAM_WORK_MODE:
 		case HFI_PROPERTY_PARAM_VENC_RATE_CONTROL:
@@ -216,15 +222,22 @@ static void sc_enc_worker(struct work_struct *work)
 			void *vaddr = (src->vb2_buf.num_planes == 1 &&
 				       !src->vb2_buf.planes[0].data_offset) ?
 				      vb2_plane_vaddr(&src->vb2_buf, 0) : NULL;
+			dma_addr_t iova = (src->vb2_buf.num_planes == 1 &&
+					   !src->vb2_buf.planes[0].data_offset) ?
+					  vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0) : 0;
+			u32 plane_size = vb2_plane_size(&src->vb2_buf, 0);
 			u32 bytesused = vb2_get_plane_payload(&src->vb2_buf, 0);
+			bool held = false;
 
-			if (!vaddr || !bytesused ||
-			    bytesused > vb2_plane_size(&src->vb2_buf, 0)) {
+			if (!bytesused || bytesused > plane_size ||
+			    (!vaddr && !iova)) {
 				ret = -EINVAL;
 			} else {
-				ret = iris_sc_enc_submit_frame(inst, vaddr, bytesused,
+				src->sequence = inst->sequence_out;
+				ret = iris_sc_enc_submit_frame(inst, src, vaddr, iova,
+							       plane_size, bytesused,
 							       src_w, src_h, src_stride,
-							       src->vb2_buf.timestamp);
+							       src->vb2_buf.timestamp, &held);
 			}
 			if (ret == -EAGAIN) {
 				v4l2_m2m_buf_queue(inst->m2m_ctx, src);
@@ -232,8 +245,9 @@ static void sc_enc_worker(struct work_struct *work)
 				return;
 			}
 			if (!ret)
-				src->sequence = inst->sequence_out++;
-			v4l2_m2m_buf_done(src, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+				inst->sequence_out++;
+			if (!held || ret)
+				v4l2_m2m_buf_done(src, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 			if (ret)
 				break;
 			did_work = true;
@@ -364,6 +378,8 @@ void iris_sc_enc_stop_streaming(struct iris_inst *inst, struct vb2_queue *q)
 	iris_sc_enc_cancel(inst);
 
 	mutex_lock(&inst->lock);
+	if (V4L2_TYPE_IS_OUTPUT(q->type))
+		iris_sc_enc_drain_in_vbs(inst);
 	iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 	if (!vb2_is_streaming(other_vq) && inst->hfi_session_opened) {
 		iris_hfi_session_close(inst);

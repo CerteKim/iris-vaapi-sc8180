@@ -49,6 +49,11 @@ struct vpu_surface {
 	int exported;		/* backing has been exported to a DRM client */
 	int initialized;	/* backing has decoded or neutral-black pixels */
 	int own_layout;		/* visible rectangle copied into surface layout */
+	int external;		/* imported via DRM_PRIME_2 (external DMA-BUF) */
+	int is_dmabuf;		/* bfd is a real DMA-BUF (DRM PRIME / dma-heap) */
+	unsigned int ext_pitch[2];
+	unsigned int ext_offset[2];
+	uint64_t ext_modifier;
 	int present_write_failed; /* Stage100: an uncertain generation cannot be reused */
 	int present_gpu_write;
 	int write_started;	/* DMA_BUF_SYNC write access spans async decode */

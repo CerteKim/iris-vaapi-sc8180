@@ -3,6 +3,8 @@
  * and lightweight derived views over a surface backing (vaDeriveImage). */
 
 #include "vaapi_internal.h"
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
 
 static unsigned int
 vpu_surface_pitch(unsigned int width, unsigned int fourcc)
@@ -240,5 +242,69 @@ vpu_vaPutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID image,
 		unsigned int src_height, int dest_x, int dest_y,
 		unsigned int dest_width, unsigned int dest_height)
 {
-	return VA_STATUS_ERROR_UNIMPLEMENTED;
+	struct vpu_drv_data *dd = ctx ? ctx->pDriverData : NULL;
+	struct vpu_surface_encode_info sinfo;
+	unsigned int pitch, size, cap_w, cap_h, fourcc;
+	int img_i = -1, i;
+	void *mem = NULL;
+	const uint8_t *src_base = NULL;
+	unsigned int img_w, img_h, img_pitch, img_chroma, bytes, row_bytes, copy_w, copy_h;
+
+	if (!dd || !dd->surfs)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	if (!vpu_surfaces_valid(dd->surfs, surface))
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	for (i = 0; i < dd->img_n; i++) {
+		if (dd->img_ids[i] == image) {
+			src_base = dd->img_data[i];
+			img_i = i;
+			break;
+		}
+	}
+	if (!src_base)
+		return VA_STATUS_ERROR_INVALID_IMAGE;
+	if (vpu_surfaces_buffer(dd->surfs, surface, &mem, &pitch, &size,
+				&cap_w, &cap_h, &fourcc) || !mem)
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	if (dd->img_fourcc[img_i] != fourcc)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+
+	img_w = dd->img_ws[img_i];
+	img_h = dd->img_hs[img_i];
+	img_pitch = vpu_surface_pitch(img_w, fourcc);
+	img_chroma = img_pitch * ALIGN(img_h, 32);
+	bytes = fourcc == VA_FOURCC_P010 ? 2 : 1;
+	copy_w = src_width < dest_width ? src_width : dest_width;
+	copy_h = src_height < dest_height ? src_height : dest_height;
+	if (src_x < 0 || src_y < 0 || dest_x < 0 || dest_y < 0 ||
+	    (src_x | src_y | dest_x | dest_y | copy_w | copy_h) & 1 ||
+	    (unsigned int)src_x + copy_w > img_w ||
+	    (unsigned int)src_y + copy_h > img_h ||
+	    (unsigned int)dest_x + copy_w > cap_w ||
+	    (unsigned int)dest_y + copy_h > cap_h)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	if (vpu_surfaces_get_encode_info(dd->surfs, surface, &sinfo) == 0 &&
+	    sinfo.is_dmabuf && sinfo.fd >= 0) {
+		struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+		(void)ioctl(sinfo.fd, DMA_BUF_IOCTL_SYNC, &sync);
+	} else {
+		sinfo.is_dmabuf = 0;
+	}
+
+	row_bytes = copy_w * bytes;
+	for (i = 0; i < (int)copy_h; i++)
+		memcpy((uint8_t *)mem + (unsigned int)(dest_y + i) * pitch + (unsigned int)dest_x * bytes,
+		       src_base + (unsigned int)(src_y + i) * img_pitch + (unsigned int)src_x * bytes,
+		       row_bytes);
+	for (i = 0; i < (int)(copy_h / 2); i++)
+		memcpy((uint8_t *)mem + pitch * cap_h + (unsigned int)(dest_y / 2 + i) * pitch + (unsigned int)dest_x * bytes,
+		       src_base + img_chroma + (unsigned int)(src_y / 2 + i) * img_pitch + (unsigned int)src_x * bytes,
+		       row_bytes);
+
+	if (sinfo.is_dmabuf && sinfo.fd >= 0) {
+		struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
+		(void)ioctl(sinfo.fd, DMA_BUF_IOCTL_SYNC, &sync);
+	}
+	return VA_STATUS_SUCCESS;
 }

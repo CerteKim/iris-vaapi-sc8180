@@ -126,13 +126,83 @@ vpu_vaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
 		       VASurfaceID *surfaces, unsigned int num_surfaces,
 		       VASurfaceAttrib *attrib_list, unsigned int num_attribs)
 {
+	struct vpu_drv_data *dd;
+	struct vpu_surfaces *t;
 	unsigned int i;
+	int mem_type = VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+	const VADRMPRIMESurfaceDescriptor *prime2 = NULL;
 
-	for (i = 0; i < num_attribs; i++)
+	for (i = 0; i < num_attribs; i++) {
 		if (attrib_list[i].type == VASurfaceAttribPixelFormat &&
 		    attrib_list[i].value.type == VAGenericValueTypeInteger &&
 		    attrib_list[i].value.value.i == VA_FOURCC_P010)
 			format = VA_RT_FORMAT_YUV420_10;
+		else if (attrib_list[i].type == VASurfaceAttribMemoryType &&
+			 attrib_list[i].value.type == VAGenericValueTypeInteger)
+			mem_type = attrib_list[i].value.value.i;
+		else if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor &&
+			 attrib_list[i].value.type == VAGenericValueTypePointer)
+			prime2 = attrib_list[i].value.value.p;
+	}
+
+	if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) {
+		unsigned int fourcc, pitch0 = 0, offset0 = 0, pitch1 = 0, offset1 = 0;
+		unsigned int obj_idx = 0;
+		uint64_t mod = DRM_FORMAT_MOD_LINEAR;
+		int fd;
+		unsigned int size;
+
+		if (!prime2 || !surfaces || num_surfaces != 1 || !prime2->num_objects ||
+		    !prime2->num_layers)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		dd = vpu_drv_data(ctx);
+		if (!dd)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		t = vpu_ensure_surfs(dd);
+		if (!t)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+
+		fourcc = prime2->fourcc ? prime2->fourcc :
+			 ((format & VA_RT_FORMAT_YUV420_10) ? VA_FOURCC_P010 : VA_FOURCC_NV12);
+		if (prime2->num_layers == 1) {
+			obj_idx = prime2->layers[0].object_index[0];
+			pitch0 = prime2->layers[0].pitch[0];
+			offset0 = prime2->layers[0].offset[0];
+			if (prime2->layers[0].num_planes >= 2) {
+				pitch1 = prime2->layers[0].pitch[1];
+				offset1 = prime2->layers[0].offset[1];
+			}
+		} else {
+			obj_idx = prime2->layers[0].object_index[0];
+			pitch0 = prime2->layers[0].pitch[0];
+			offset0 = prime2->layers[0].offset[0];
+			pitch1 = prime2->layers[1].pitch[0];
+			offset1 = prime2->layers[1].offset[0];
+		}
+		if (obj_idx >= prime2->num_objects)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		fd = prime2->objects[obj_idx].fd;
+		size = prime2->objects[obj_idx].size;
+		mod = prime2->objects[obj_idx].drm_format_modifier;
+		if (!pitch0)
+			pitch0 = ALIGN(width, 128);
+		if (!pitch1)
+			pitch1 = pitch0;
+		if (!offset1)
+			offset1 = pitch0 * height;
+		surfaces[0] = ++dd->surface_id;
+		if (vpu_surfaces_import_dmabuf(t, surfaces[0],
+					       prime2->width ? prime2->width : width,
+					       prime2->height ? prime2->height : height,
+					       fourcc, fd, size,
+					       pitch0, offset0, pitch1, offset1, mod))
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		DBG("[surf] imported DRM_PRIME_2 surf=%u fd=%d %ux%u pitch=%u/%u off=%u/%u mod=%#llx\n",
+		    surfaces[0], fd, width, height, pitch0, pitch1, offset0, offset1,
+		    (unsigned long long)mod);
+		return VA_STATUS_SUCCESS;
+	}
+
 	return vpu_vaCreateSurfaces(ctx, width, height, format, num_surfaces,
 				     surfaces);
 }
@@ -145,7 +215,7 @@ vpu_vaQuerySurfaceAttributes(VADriverContextP dpy, VAConfigID config,
 	struct vpu_drv_data *dd = dpy ? dpy->pDriverData : NULL;
 	struct vpu_config *cfg;
 	unsigned int max_width, max_height;
-	enum { PIXEL_FORMAT, MIN_WIDTH, MAX_WIDTH, MIN_HEIGHT, MAX_HEIGHT };
+	enum { PIXEL_FORMAT, MIN_WIDTH, MAX_WIDTH, MIN_HEIGHT, MAX_HEIGHT, MEM_TYPE };
 	VASurfaceAttrib attrs[] = {
 		[PIXEL_FORMAT] = { .type = VASurfaceAttribPixelFormat,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
@@ -163,6 +233,11 @@ vpu_vaQuerySurfaceAttributes(VADriverContextP dpy, VAConfigID config,
 		[MAX_HEIGHT] = { .type = VASurfaceAttribMaxHeight,
 		  .flags = VA_SURFACE_ATTRIB_GETTABLE,
 		  .value.type = VAGenericValueTypeInteger },
+		[MEM_TYPE] = { .type = VASurfaceAttribMemoryType,
+		  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+		  .value.type = VAGenericValueTypeInteger,
+		  .value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA |
+				   VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 },
 	};
 	unsigned int want = ARRAY_SIZE(attrs);
 

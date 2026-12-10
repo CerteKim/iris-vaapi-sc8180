@@ -11,6 +11,7 @@
 #include "iris_ctrls.h"
 #include "iris_instance.h"
 #include "iris_power.h"
+#include "iris_sc8180x_enc.h"
 #include "iris_venc.h"
 #include "iris_vpu_buffer.h"
 
@@ -418,6 +419,11 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 		ret = iris_check_core_mbps(inst);
 		if (ret)
 			goto reset_rate;
+		if (inst->core->sc8180x_host_buffers) {
+			ret = iris_sc_enc_set_framerate(inst, (u32)fps);
+			if (ret)
+				goto reset_rate;
+		}
 	}
 
 	return 0;

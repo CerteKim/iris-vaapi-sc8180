@@ -11,8 +11,14 @@ vpu_free_buffers(struct vpu_drv_data *dd)
 {
 	int i;
 
-	for (i = 0; i < dd->n_bufs; i++)
+	for (i = 0; i < dd->n_bufs; i++) {
+		if (dd->buf_types[i] == VAEncCodedBufferType && dd->buf_data[i]) {
+			struct vpu_coded_buf *cb = dd->buf_data[i];
+
+			free(cb->payload);
+		}
 		free(dd->buf_data[i]);
+	}
 	dd->n_bufs = 0;
 }
 
@@ -45,12 +51,32 @@ vpu_vaCreateBuffer(VADriverContextP ctx, VAContextID context_id,
 	if (size > UINT_MAX / dd->buf_num_elements[dd->n_bufs])
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	dd->buf_sizes[dd->n_bufs] = size * dd->buf_num_elements[dd->n_bufs];
-	dd->buf_data[dd->n_bufs] = calloc(1, dd->buf_sizes[dd->n_bufs] ?
-						 dd->buf_sizes[dd->n_bufs] : 1);
-	if (!dd->buf_data[dd->n_bufs])
-		return VA_STATUS_ERROR_ALLOCATION_FAILED;
-	if (data && dd->buf_sizes[dd->n_bufs])
-		memcpy(dd->buf_data[dd->n_bufs], data, dd->buf_sizes[dd->n_bufs]);
+	if (type == VAEncCodedBufferType) {
+		struct vpu_coded_buf *cb = calloc(1, sizeof(*cb));
+		size_t cap = dd->buf_sizes[dd->n_bufs] ? dd->buf_sizes[dd->n_bufs] : (1024u * 1024u);
+
+		if (!cb)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		cb->payload = malloc(cap);
+		if (!cb->payload) {
+			free(cb);
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		}
+		cb->cap = cap;
+		cb->seg.buf = cb->payload;
+		cb->seg.size = 0;
+		cb->seg.bit_offset = 0;
+		cb->seg.status = 0;
+		cb->seg.next = NULL;
+		dd->buf_data[dd->n_bufs] = cb;
+	} else {
+		dd->buf_data[dd->n_bufs] = calloc(1, dd->buf_sizes[dd->n_bufs] ?
+							 dd->buf_sizes[dd->n_bufs] : 1);
+		if (!dd->buf_data[dd->n_bufs])
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		if (data && dd->buf_sizes[dd->n_bufs])
+			memcpy(dd->buf_data[dd->n_bufs], data, dd->buf_sizes[dd->n_bufs]);
+	}
 	dd->buf_ids[dd->n_bufs] = ++dd->buffer_id;
 	*buf_id = dd->buf_ids[dd->n_bufs];
 	dd->n_bufs++;
@@ -91,6 +117,16 @@ vpu_vaMapBuffer(VADriverContextP ctx, VABufferID buf_id, void **pbuf)
 	i = vpu_find_buffer(dd, buf_id);
 	if (i < 0)
 		return VA_STATUS_ERROR_INVALID_BUFFER;
+	if (dd->buf_types[i] == VAEncCodedBufferType) {
+		int e;
+
+		for (e = 0; e < dd->n_engines; e++) {
+			if (!dd->engines[e].enc)
+				continue;
+			if (vpu_encode_sync_coded_buf(dd->engines[e].enc, buf_id))
+				return VA_STATUS_ERROR_ENCODING_ERROR;
+		}
+	}
 	*pbuf = dd->buf_data[i];
 	return VA_STATUS_SUCCESS;
 }
@@ -112,6 +148,15 @@ vpu_vaDestroyBuffer(VADriverContextP ctx, VABufferID buf_id)
 	i = vpu_find_buffer(dd, buf_id);
 	if (i < 0)
 		return VA_STATUS_ERROR_INVALID_BUFFER;
+	if (dd->buf_types[i] == VAEncCodedBufferType && dd->buf_data[i]) {
+		struct vpu_coded_buf *cb = dd->buf_data[i];
+		int e;
+
+		for (e = 0; e < dd->n_engines; e++)
+			if (dd->engines[e].enc)
+				(void)vpu_encode_sync_coded_buf(dd->engines[e].enc, buf_id);
+		free(cb->payload);
+	}
 	free(dd->buf_data[i]);
 	dd->buf_ids[i] = dd->buf_ids[dd->n_bufs - 1];
 	dd->buf_types[i] = dd->buf_types[dd->n_bufs - 1];

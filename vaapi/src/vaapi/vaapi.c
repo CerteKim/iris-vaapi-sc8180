@@ -13,6 +13,7 @@
 
 const VAEntrypoint vpu_entrypoints[VPU_NUM_ENTRYPOINTS] = {
 	VAEntrypointVLD,
+	VAEntrypointEncSlice,
 };
 
 static int g_dbg = -1;
@@ -71,8 +72,12 @@ vpu_vaTerminate(VADriverContextP ctx)
 			free(dd->img_data[i]);
 		dd->img_n = 0;
 		dd->derived_n = 0;
-		for (i = 0; i < dd->n_engines; i++)
-			vpu_decode_destroy(dd->engines[i].dec);
+		for (i = 0; i < dd->n_engines; i++) {
+			if (dd->engines[i].dec)
+				vpu_decode_destroy(dd->engines[i].dec);
+			if (dd->engines[i].enc)
+				vpu_encode_destroy(dd->engines[i].enc);
+		}
 		dd->n_engines = 0;
 		for (i = 0; i < dd->n_retired_vp9; i++)
 			vpu_decode_destroy(dd->retired_vp9[i]);
@@ -243,7 +248,7 @@ __vaDriverInit_1_0(VADriverContextP ctx, int major_version, int minor_version)
 	ctx->vtable = vt;
 	ctx->max_profiles = vpu_codec_profile_count();
 	ctx->max_entrypoints = VPU_NUM_ENTRYPOINTS;
-	ctx->max_attributes = 1;
+	ctx->max_attributes = 16;
 	ctx->max_image_formats = 2;
 	ctx->max_subpic_formats = 1;
 	ctx->max_display_attributes = 0;

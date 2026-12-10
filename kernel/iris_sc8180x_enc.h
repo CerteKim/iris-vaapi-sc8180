@@ -36,16 +36,25 @@ struct sc_enc_output_info {
 	bool eos;
 };
 
+struct vb2_v4l2_buffer;
+
 /* Core/HFI entry points (implemented in iris_sc8180x_enc_core.h via iris_sc8180x_boot.c) */
 int iris_sc_enc_session_open(struct iris_inst *inst);
 void iris_sc_enc_progress(struct iris_inst *inst, struct sc_enc_progress *out);
-int iris_sc_enc_submit_frame(struct iris_inst *inst, const void *src, u32 bytesused,
-			     u32 src_w, u32 src_h, u32 src_stride, u64 timestamp_ns);
+int iris_sc_enc_submit_frame(struct iris_inst *inst, struct vb2_v4l2_buffer *src_vb,
+			     const void *src_vaddr, dma_addr_t src_iova,
+			     u32 src_plane_size, u32 bytesused,
+			     u32 src_w, u32 src_h, u32 src_stride,
+			     u64 timestamp_ns, bool *held_out);
 int iris_sc_enc_submit_eos(struct iris_inst *inst);
 int iris_sc_enc_pop_output(struct iris_inst *inst, void *dst, u32 dst_size,
 			   struct sc_enc_output_info *info);
 int iris_sc_enc_requeue_output(struct iris_inst *inst, u32 slot);
+void iris_sc_enc_drain_in_vbs(struct iris_inst *inst);
 void iris_sc_enc_fault(struct iris_inst *inst, int error);
+int iris_sc_enc_set_bitrate(struct iris_inst *inst, u32 bitrate);
+int iris_sc_enc_set_framerate(struct iris_inst *inst, u32 fps);
+int iris_sc_enc_request_sync_frame(struct iris_inst *inst);
 
 /* V4L2/vb2/worker entry points (implemented in iris_sc8180x_enc.c) */
 void iris_sc_enc_init(struct iris_inst *inst);

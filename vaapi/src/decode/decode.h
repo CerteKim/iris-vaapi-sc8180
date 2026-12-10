@@ -30,6 +30,25 @@ void vpu_surfaces_destroy(struct vpu_surfaces *t);
 int vpu_surfaces_alloc(struct vpu_surfaces *t, VASurfaceID id,
 		     unsigned int width, unsigned int height,
 		     unsigned int fourcc);
+int vpu_surfaces_import_dmabuf(struct vpu_surfaces *t, VASurfaceID id,
+			       unsigned int width, unsigned int height,
+			       unsigned int fourcc, int fd, unsigned int size,
+			       unsigned int pitch0, unsigned int offset0,
+			       unsigned int pitch1, unsigned int offset1,
+			       uint64_t modifier);
+struct vpu_surface_encode_info {
+	int fd;
+	int is_dmabuf;
+	void *map;
+	unsigned int size;
+	unsigned int width, height;
+	unsigned int pitch[2];
+	unsigned int offset[2];
+	uint64_t modifier;
+	unsigned int fourcc;
+};
+int vpu_surfaces_get_encode_info(struct vpu_surfaces *t, VASurfaceID id,
+				 struct vpu_surface_encode_info *out);
 void vpu_surfaces_free(struct vpu_surfaces *t, VASurfaceID id);
 /* Sync routing: drains the owning engine until @id is ready.  Never-queued,
  * already-decoded surfaces and surfaces whose engine is gone succeed

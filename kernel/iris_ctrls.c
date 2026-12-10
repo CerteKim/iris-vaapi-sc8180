@@ -10,6 +10,7 @@
 #include "iris_hfi_gen1_defines.h"
 #include "iris_hfi_gen2_defines.h"
 #include "iris_instance.h"
+#include "iris_sc8180x_enc.h"
 
 #define CABAC_MAX_BITRATE 160000000
 #define CAVLC_MAX_BITRATE 220000000
@@ -209,6 +210,12 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 			return -EINVAL;
 		inst->display_delay_enable = ctrl->val;
 		return 0;
+	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+		if (inst->domain != ENCODER)
+			return -EINVAL;
+		if (inst->core->sc8180x_host_buffers && vb2_is_streaming(q))
+			return iris_sc_enc_request_sync_frame(inst);
+		return 0;
 	default:
 		break;
 	}
@@ -226,10 +233,13 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	inst->fw_caps[cap_id].value = ctrl->val;
 
-	if (vb2_is_streaming(q) &&
-	    !(inst->core->sc8180x_host_buffers && inst->domain == ENCODER)) {
-		if (cap[cap_id].set)
+	if (vb2_is_streaming(q)) {
+		if (inst->core->sc8180x_host_buffers && inst->domain == ENCODER) {
+			if (cap_id == BITRATE)
+				return iris_sc_enc_set_bitrate(inst, ctrl->val);
+		} else if (cap[cap_id].set) {
 			cap[cap_id].set(inst, cap_id);
+		}
 	}
 
 	return 0;
@@ -262,6 +272,8 @@ int iris_ctrls_init(struct iris_inst *inst)
 	if (inst->domain == DECODER &&
 	    inst->core->iris_platform_data->legacy_vpu5)
 		handler_ctrls += 2;
+	else if (inst->domain == ENCODER)
+		handler_ctrls += 1;
 
 	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, handler_ctrls);
 	if (ret)
@@ -318,6 +330,8 @@ int iris_ctrls_init(struct iris_inst *inst)
 	} else {
 		v4l2_ctrl_new_std(&inst->ctrl_handler, NULL,
 				  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 4);
+		v4l2_ctrl_new_std(&inst->ctrl_handler, &iris_ctrl_ops,
+				  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
 	}
 
 	ret = inst->ctrl_handler.error;

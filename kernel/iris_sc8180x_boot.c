@@ -211,7 +211,7 @@ struct sc_pool_buffer {
 	bool user_returned;
 };
 
-#define SC_MAX_SESSIONS 8u
+#define SC_MAX_SESSIONS 16u
 #define SC_TOTAL_IOVA_BUDGET (2400ULL * 1024ULL * 1024ULL)
 
 enum sc_drc_phase {
@@ -227,6 +227,7 @@ struct sc8180x_session {
 	struct iris_inst *inst;
 	u32 sid;
 	bool is_encoder;
+	u32 enc_fps;
 	struct sc_enc_state *enc;
 	bool failed;
 	bool fault_counted;
@@ -2975,11 +2976,28 @@ static void sc_recalc_perf(struct sc8180x_boot *b, const char *reason)
 			continue;
 		active++;
 		spx = (u64)s->format.width * s->format.height;
-		if (s->format.bit_depth == 10 || s->is_encoder)
+		if (s->is_encoder) {
+			u32 efps = max(READ_ONCE(s->enc_fps), 30u);
+
+			spx = div_u64(spx * efps, 60u);
 			spx = (spx * 3ULL) / 2ULL;
+		} else if (s->format.bit_depth == 10) {
+			spx = (spx * 3ULL) / 2ULL;
+		}
 		total_px += spx;
 		sc_select_session_perf(b, &s->format, s->single_stream_ubwc,
 				       &sr, &sc, &sbw, &speak);
+		if (s->is_encoder && READ_ONCE(s->enc_fps) > 60u) {
+			u32 uhd_kbps = READ_ONCE(sc_uhd_bw_kbps);
+
+			if (spx > 2560ULL * 1440ULL && uhd_kbps) {
+				sbw = uhd_kbps;
+				speak = true;
+			} else if (spx > 1920ULL * 1088ULL && uhd_kbps) {
+				sbw = max(sbw, min(uhd_kbps, 2400000u));
+				speak = true;
+			}
+		}
 		if (sr > max_rate) {
 			max_rate = sr;
 			max_corner = sc;

@@ -105,6 +105,8 @@ vpu_vaQueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
 {
 	struct vpu_drv_data *dd;
 
+	int count = 0;
+
 	if (!num_entrypoints)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 	dd = vpu_drv_data(ctx);
@@ -115,13 +117,15 @@ vpu_vaQueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
 		return VA_STATUS_SUCCESS;
 	}
 
-	*num_entrypoints = VPU_NUM_ENTRYPOINTS;
-	if (entrypoint_list) {
-		if (*num_entrypoints > (int)VPU_NUM_ENTRYPOINTS)
-			*num_entrypoints = VPU_NUM_ENTRYPOINTS;
-		memcpy(entrypoint_list, vpu_entrypoints,
-		       *num_entrypoints * sizeof(*entrypoint_list));
+	if (entrypoint_list)
+		entrypoint_list[count] = VAEntrypointVLD;
+	count++;
+	if (vpu_encode_profile_supported(profile)) {
+		if (entrypoint_list)
+			entrypoint_list[count] = VAEntrypointEncSlice;
+		count++;
 	}
+	*num_entrypoints = count;
 	return VA_STATUS_SUCCESS;
 }
 
@@ -134,7 +138,8 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
 	unsigned int max_width, max_height;
 	int i;
 
-	if (entrypoint != VAEntrypointVLD)
+	if (entrypoint != VAEntrypointVLD &&
+	    !(entrypoint == VAEntrypointEncSlice && vpu_encode_profile_supported(profile)))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 	dd = vpu_drv_data(ctx);
 	if (!dd)
@@ -145,6 +150,48 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 	vpu_profile_max_dimensions(profile, &max_width, &max_height);
 	for (i = 0; i < num_attribs; i++) {
+		if (entrypoint == VAEntrypointEncSlice) {
+			switch (attrib_list[i].type) {
+			case VAConfigAttribRTFormat:
+				attrib_list[i].value = VA_RT_FORMAT_YUV420;
+				break;
+			case VAConfigAttribRateControl:
+				attrib_list[i].value = VA_RC_CBR | VA_RC_VBR | VA_RC_CQP;
+				break;
+			case VAConfigAttribEncPackedHeaders:
+				attrib_list[i].value = VA_ENC_PACKED_HEADER_SEQUENCE |
+						       VA_ENC_PACKED_HEADER_PICTURE |
+						       VA_ENC_PACKED_HEADER_RAW_DATA |
+						       VA_ENC_PACKED_HEADER_MISC;
+				break;
+			case VAConfigAttribEncMaxRefFrames:
+				attrib_list[i].value = 1; /* 1 L0 ref, 0 L1 ref */
+				break;
+			case VAConfigAttribEncMaxSlices:
+				attrib_list[i].value = 1;
+				break;
+			case VAConfigAttribEncSliceStructure:
+				attrib_list[i].value = VA_ENC_SLICE_STRUCTURE_ARBITRARY_ROWS |
+						       VA_ENC_SLICE_STRUCTURE_ARBITRARY_MACROBLOCKS;
+				break;
+			case VAConfigAttribEncInterlaced:
+				attrib_list[i].value = VA_ENC_INTERLACED_NONE;
+				break;
+			case VAConfigAttribEncQualityRange:
+				attrib_list[i].value = 1;
+				break;
+			case VAConfigAttribMaxPictureWidth:
+				attrib_list[i].value = max_width;
+				break;
+			case VAConfigAttribMaxPictureHeight:
+				attrib_list[i].value = max_height;
+				break;
+			default:
+				attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
+				break;
+			}
+			continue;
+		}
 		switch (attrib_list[i].type) {
 		case VAConfigAttribRTFormat:
 			attrib_list[i].value = vpu_profile_rt_format(profile);
@@ -172,9 +219,11 @@ vpu_vaCreateConfig(VADriverContextP ctx, VAProfile profile,
 		    int num_attribs, VAConfigID *config_id)
 {
 	struct vpu_drv_data *dd;
+	uint32_t rc_mode = VA_RC_VBR;
 	int i;
 
-	if (entrypoint != VAEntrypointVLD)
+	if (entrypoint != VAEntrypointVLD &&
+	    !(entrypoint == VAEntrypointEncSlice && vpu_encode_profile_supported(profile)))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 	if (!config_id)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -195,14 +244,22 @@ vpu_vaCreateConfig(VADriverContextP ctx, VAProfile profile,
 		if (attrib_list[i].type == VAConfigAttribDecProcessing &&
 		    attrib_list[i].value)
 			return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+		if (entrypoint == VAEntrypointEncSlice &&
+		    attrib_list[i].type == VAConfigAttribRateControl) {
+			if (!(attrib_list[i].value & (VA_RC_CBR | VA_RC_VBR | VA_RC_CQP)))
+				return VA_STATUS_ERROR_INVALID_VALUE;
+			rc_mode = attrib_list[i].value;
+		}
 	}
 
 	*config_id = ++dd->config_id;
 	dd->configs[dd->n_configs].id = *config_id;
 	dd->configs[dd->n_configs].profile = profile;
+	dd->configs[dd->n_configs].entrypoint = entrypoint;
+	dd->configs[dd->n_configs].rc_mode = rc_mode;
 	dd->n_configs++;
-	fprintf(stderr, "[cfg] created config=%u profile=%d\n", *config_id,
-		profile);
+	fprintf(stderr, "[cfg] created config=%u profile=%d ep=%d\n", *config_id,
+		profile, entrypoint);
 	return VA_STATUS_SUCCESS;
 }
 
@@ -238,7 +295,7 @@ vpu_vaQueryConfigAttributes(VADriverContextP ctx, VAConfigID config_id,
 	if (!cfg)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	*profile = cfg->profile;
-	*entrypoint = VAEntrypointVLD;
+	*entrypoint = cfg->entrypoint;
 	if (attrib_list) {
 		/* num_attribs is an output here (clients pass uninitialized
 		 * garbage); always report one supported RT format. */
