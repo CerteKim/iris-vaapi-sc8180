@@ -24,6 +24,7 @@
 
 #include "decode_internal.h"
 #include "sc8180x_bringup.h"
+#include "vpp/vpp.h"
 #include <drm.h>
 #include <msm_drm.h>
 
@@ -1314,6 +1315,7 @@ vpu_surfaces_destroy(struct vpu_surfaces *t)
 			vpu_gles_copy_forget(s->owner->gles_copy, s->backing_serial);
 		}
 		vpu_vk_copy_forget(t->vk_copy, s->backing_serial);
+		vpu_vpp_forget(s->backing_serial);
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
 			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));
@@ -1480,6 +1482,7 @@ vpu_surfaces_get_encode_info(struct vpu_surfaces *t, VASurfaceID id,
 		out->width = s->sw;
 		out->height = s->sh;
 		out->fourcc = s->fourcc;
+		out->serial = s->backing_serial;
 		if (s->external) {
 			out->pitch[0] = s->ext_pitch[0];
 			out->offset[0] = s->ext_offset[0];
@@ -1531,6 +1534,7 @@ vpu_surfaces_free(struct vpu_surfaces *t, VASurfaceID id)
 			vpu_gles_copy_forget(s->owner->gles_copy, s->backing_serial);
 		}
 		vpu_vk_copy_forget(t->vk_copy, s->backing_serial);
+		vpu_vpp_forget(s->backing_serial);
 		if (s->owner && s->owner->dec_open &&
 		    (s->write_started || s->fence_token))
 			(vpu_sc8180x_present()?surface_cancel_write(s->owner->session,s):surface_finish_write(s->owner->session,s));

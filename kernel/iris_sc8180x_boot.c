@@ -2987,11 +2987,11 @@ static void sc_recalc_perf(struct sc8180x_boot *b, const char *reason)
 		total_px += spx;
 		sc_select_session_perf(b, &s->format, s->single_stream_ubwc,
 				       &sr, &sc, &sbw, &speak);
-		if (s->is_encoder && READ_ONCE(s->enc_fps) > 60u) {
+		if (s->is_encoder && READ_ONCE(s->enc_fps) >= 50u) {
 			u32 uhd_kbps = READ_ONCE(sc_uhd_bw_kbps);
 
-			if (spx > 2560ULL * 1440ULL && uhd_kbps) {
-				sbw = uhd_kbps;
+			if (spx > 2560ULL * 1440ULL) {
+				sbw = max(uhd_kbps, 6400000u);
 				speak = true;
 			} else if (spx > 1920ULL * 1088ULL && uhd_kbps) {
 				sbw = max(sbw, min(uhd_kbps, 2400000u));

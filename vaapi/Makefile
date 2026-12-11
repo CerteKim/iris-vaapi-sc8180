@@ -120,7 +120,7 @@ $(DECODE_OBJ): src/decode/decode.c $(DECODE_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/decode/decode.c
 
-$(ENCODE_OBJ): src/encode/encode.c src/encode/encode.h src/decode/decode.h
+$(ENCODE_OBJ): src/encode/encode.c src/encode/encode.h src/decode/decode.h src/vk_copy.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/encode/encode.c
 
@@ -251,9 +251,9 @@ $(TEST_CODEC): test/codec/test_codec.c $(CODEC_OBJS) $(H264_OBJ) $(HEVC_OBJ) $(H
 clean:
 	rm -rf $(BUILD)
 
-$(BUILD)/test_vp9_continuation: test/test_vp9_continuation.c src/decode/decode.c src/decode/surface.c src/decode/decode_internal.h
+$(BUILD)/test_vp9_continuation: test/test_vp9_continuation.c src/decode/decode.c src/decode/surface.c src/vpp/vpp.c src/decode/decode_internal.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ test/test_vp9_continuation.c src/decode/decode.c src/decode/surface.c $(LDLIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ test/test_vp9_continuation.c src/decode/decode.c src/decode/surface.c src/vpp/vpp.c $(LDLIBS)
 
 $(BUILD)/test_surfaces_epoch: test/test_surfaces_epoch.c $(DECODE_OBJS) $(GLES_COPY_OBJ) src/decode/decode_internal.h
 	@mkdir -p $(BUILD)

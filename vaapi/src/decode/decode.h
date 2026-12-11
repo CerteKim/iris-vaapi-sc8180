@@ -46,6 +46,7 @@ struct vpu_surface_encode_info {
 	unsigned int offset[2];
 	uint64_t modifier;
 	unsigned int fourcc;
+	uint64_t serial;
 };
 int vpu_surfaces_get_encode_info(struct vpu_surfaces *t, VASurfaceID id,
 				 struct vpu_surface_encode_info *out);

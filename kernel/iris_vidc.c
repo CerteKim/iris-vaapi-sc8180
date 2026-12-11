@@ -1040,6 +1040,7 @@ static const struct v4l2_ioctl_ops iris_sc_enc_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 	.vidioc_reqbufs = iris_sc_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_qbuf = iris_sc_enc_qbuf,
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_streamon = iris_sc_enc_streamon,

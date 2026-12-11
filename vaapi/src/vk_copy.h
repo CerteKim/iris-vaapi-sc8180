@@ -29,6 +29,17 @@ int vpu_vk_copy_ubwc_nv12(struct vpu_vk_copy *copy,
 			  unsigned int dst_pitch, unsigned int dst_uv_off,
 			  unsigned int copy_w, unsigned int copy_h);
 
+/* Compress a linear NV12 DMA-BUF into a Qualcomm NV12_UBWC DMA-BUF via
+ * Turnip vkCmdCopyImage and wait for completion (for V4L2_PIX_FMT_QC08C
+ * hardware encode). */
+int vpu_vk_copy_nv12_to_ubwc(struct vpu_vk_copy *copy,
+			     uint64_t src_key, int src_fd,
+			     unsigned int src_w, unsigned int src_h,
+			     unsigned int src_pitch, unsigned int src_uv_off,
+			     uint64_t dst_key, int dst_fd,
+			     unsigned int dst_w, unsigned int dst_h,
+			     unsigned int copy_w, unsigned int copy_h);
+
 /* Transfer the two visible NV12 ranges for the Book S 3840x2160 layout. */
 int vpu_vk_copy_nv12_2160p(struct vpu_vk_copy *copy,
 			uint64_t src_key, int src_fd, size_t src_size,

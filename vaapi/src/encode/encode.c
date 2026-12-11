@@ -21,6 +21,7 @@
 #include <va/va_enc_hevc.h>
 
 #include "encode.h"
+#include "vk_copy.h"
 
 #ifndef ALIGN
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
@@ -38,9 +39,9 @@
 #define V4L2_MEMORY_FLAG_NON_COHERENT (1 << 0)
 #endif
 
-#define VPU_ENC_OUT_BUFS 6
+#define VPU_ENC_OUT_BUFS 8
 #define VPU_ENC_CAP_BUFS 8
-#define VPU_ENC_MAX_INFLIGHT 6
+#define VPU_ENC_MAX_INFLIGHT 8
 
 struct vpu_enc_mmap {
 	void *ptr;
@@ -78,6 +79,10 @@ struct vpu_encode_ctx {
 	int started;
 	int use_dmabuf;
 	int use_ubwc;
+	int use_vk_ubwc;
+	struct vpu_vk_copy *vk;
+	int ubwc_exp_fd[VPU_ENC_OUT_BUFS];
+	uint64_t ubwc_exp_key[VPU_ENC_OUT_BUFS];
 	int fatal_error;
 	unsigned int out_count;
 	unsigned int cap_count;
@@ -238,6 +243,13 @@ enc_stop_v4l2(struct vpu_encode_ctx *ctx)
 		ctx->started = 0;
 	}
 	for (i = 0; i < VPU_ENC_OUT_BUFS; i++) {
+		if (ctx->ubwc_exp_fd[i] >= 0) {
+			if (ctx->vk && ctx->ubwc_exp_key[i])
+				vpu_vk_copy_forget(ctx->vk, ctx->ubwc_exp_key[i]);
+			close(ctx->ubwc_exp_fd[i]);
+			ctx->ubwc_exp_fd[i] = -1;
+			ctx->ubwc_exp_key[i] = 0;
+		}
 		if (ctx->out_mmap[i].ptr && ctx->out_mmap[i].ptr != MAP_FAILED)
 			munmap(ctx->out_mmap[i].ptr, ctx->out_mmap[i].len);
 		ctx->out_mmap[i].ptr = NULL;
@@ -251,6 +263,8 @@ enc_stop_v4l2(struct vpu_encode_ctx *ctx)
 	}
 	close(ctx->v4l2_fd);
 	ctx->v4l2_fd = -1;
+	for (unsigned int i = 0; i < VPU_ENC_OUT_BUFS; i++)
+		ctx->ubwc_exp_fd[i] = -1;
 }
 
 static int
@@ -342,8 +356,9 @@ enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf, int use_ubwc)
 			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
 	}
 
-	/* 4. REQBUFS OUTPUT (DMABUF zero-copy or MMAP fallback) */
+	/* 4. REQBUFS OUTPUT (DMABUF zero-copy or MMAP / VK-UBWC) */
 	ctx->use_dmabuf = use_dmabuf;
+	ctx->use_vk_ubwc = (!use_dmabuf && ctx->use_ubwc);
 	memset(&req, 0, sizeof(req));
 	req.count = VPU_ENC_OUT_BUFS;
 	req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -351,7 +366,27 @@ enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf, int use_ubwc)
 	if (xioctl(ctx->v4l2_fd, VIDIOC_REQBUFS, &req) < 0)
 		goto fail;
 	ctx->out_count = req.count > VPU_ENC_OUT_BUFS ? VPU_ENC_OUT_BUFS : req.count;
-	if (!use_dmabuf) {
+	if (ctx->use_vk_ubwc) {
+		static uint64_t g_ubwc_exp_serial = 0x5542574300000000ULL;
+
+		ctx->vk = vpu_vk_copy_shared_get();
+		if (!ctx->vk || !vpu_vk_copy_ubwc_nv12_supported(ctx->vk))
+			goto fail;
+		for (i = 0; i < ctx->out_count; i++) {
+			struct v4l2_exportbuffer exp;
+
+			memset(&exp, 0, sizeof(exp));
+			exp.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+			exp.index = i;
+			exp.plane = 0;
+			exp.flags = O_RDWR | O_CLOEXEC;
+			if (xioctl(ctx->v4l2_fd, VIDIOC_EXPBUF, &exp) < 0)
+				goto fail;
+			ctx->ubwc_exp_fd[i] = exp.fd;
+			ctx->ubwc_exp_key[i] = __atomic_add_fetch(&g_ubwc_exp_serial, 1,
+								  __ATOMIC_RELAXED);
+		}
+	} else if (!use_dmabuf) {
 		for (i = 0; i < ctx->out_count; i++) {
 			struct v4l2_buffer b;
 			struct v4l2_plane pl;
@@ -446,6 +481,8 @@ vpu_encode_create(VAProfile profile, uint32_t rc_mode,
 	if (!ctx)
 		return NULL;
 	ctx->v4l2_fd = -1;
+	for (unsigned int i = 0; i < VPU_ENC_OUT_BUFS; i++)
+		ctx->ubwc_exp_fd[i] = -1;
 	ctx->profile = profile;
 	ctx->v4l2_codec = profile == VAProfileHEVCMain ?
 			  V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
@@ -1004,6 +1041,9 @@ vpu_encode_end(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id,
 		     sinfo.size >= ctx->yuv_size);
 
 	if (!ctx->started) {
+		int want_vk_ubwc = 0;
+		const char *ubwc_env = getenv("VPU_ENC_UBWC");
+
 		/* VA-API contexts often pass macroblock-aligned coded dimensions
 		 * (e.g. 1920x1088 for 1080p); use the surface's visible dimensions
 		 * so Venus emits the exact SPS conformance/crop window for HEVC/H264
@@ -1024,11 +1064,21 @@ vpu_encode_end(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id,
 			     sinfo.offset[0] == 0 &&
 			     sinfo.offset[1] == ctx->stride * ctx->y_scanlines &&
 			     sinfo.size >= ctx->yuv_size);
-		ret = enc_start_v4l2(ctx, direct_zc, is_ubwc);
-		if (ret && direct_zc && !is_ubwc) {
-			/* Fallback to MMAP if DMABUF mode was rejected. */
-			direct_zc = 0;
-			ret = enc_start_v4l2(ctx, 0, 0);
+		want_vk_ubwc = !is_ubwc && ubwc_env && !strcmp(ubwc_env, "1") &&
+			       sinfo.is_dmabuf && sinfo.fd >= 0 &&
+			       sinfo.modifier == DRM_FORMAT_MOD_LINEAR;
+		if (want_vk_ubwc) {
+			ret = enc_start_v4l2(ctx, 0, 1);
+			if (ret)
+				want_vk_ubwc = 0;
+		}
+		if (!want_vk_ubwc) {
+			ret = enc_start_v4l2(ctx, direct_zc, is_ubwc);
+			if (ret && direct_zc && !is_ubwc) {
+				/* Fallback to MMAP if DMABUF mode was rejected. */
+				direct_zc = 0;
+				ret = enc_start_v4l2(ctx, 0, 0);
+			}
 		}
 		if (ret)
 			return ret;
@@ -1073,7 +1123,21 @@ vpu_encode_end(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id,
 	out_b.timestamp.tv_usec = (suseconds_t)((ctx->frame_num % (ctx->fps ? ctx->fps : 30)) *
 						(1000000u / (ctx->fps ? ctx->fps : 30)));
 
-	if (ctx->use_dmabuf && direct_zc) {
+	if (ctx->use_vk_ubwc) {
+		out_b.memory = V4L2_MEMORY_MMAP;
+		ret = vpu_vk_copy_nv12_to_ubwc(ctx->vk,
+					       sinfo.serial, sinfo.fd,
+					       ctx->width, ctx->height,
+					       sinfo.pitch[0], sinfo.offset[1],
+					       ctx->ubwc_exp_key[idx],
+					       ctx->ubwc_exp_fd[idx],
+					       ctx->width, ctx->height,
+					       ctx->width, ctx->height);
+		if (ret)
+			return ret;
+		out_pl.bytesused = ctx->yuv_size;
+		ctx->zero_copy_count++;
+	} else if (ctx->use_dmabuf && direct_zc) {
 		out_b.memory = V4L2_MEMORY_DMABUF;
 		out_pl.m.fd = sinfo.fd;
 		out_pl.length = sinfo.size;

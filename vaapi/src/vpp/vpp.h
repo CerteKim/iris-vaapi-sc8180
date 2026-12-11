@@ -21,5 +21,6 @@ int vpu_vpp_begin(struct vpu_vpp_ctx *ctx, VASurfaceID dst_surface);
 int vpu_vpp_render(struct vpu_vpp_ctx *ctx, VABufferType type,
 		   const void *data, size_t size);
 int vpu_vpp_end(struct vpu_vpp_ctx *ctx);
+void vpu_vpp_forget(uint64_t serial);
 
 #endif

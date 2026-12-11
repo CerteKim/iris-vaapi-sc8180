@@ -1074,6 +1074,183 @@ vpu_vk_copy_ubwc_nv12(struct vpu_vk_copy *copy,
 	return ret == 1 ? 0 : ret;
 }
 
+static int
+vpu_vk_copy_nv12_to_ubwc_submit_locked(struct vpu_vk_copy *copy,
+				       uint64_t src_key, int src_fd,
+				       unsigned int src_w, unsigned int src_h,
+				       unsigned int src_pitch, unsigned int src_uv_off,
+				       uint64_t dst_key, int dst_fd,
+				       unsigned int dst_w, unsigned int dst_h,
+				       unsigned int copy_w, unsigned int copy_h,
+				       struct vpu_vk_job **job_out)
+{
+	VkCommandBufferBeginInfo begin = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	VkSubmitInfo submit = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+	};
+	VkImageMemoryBarrier pre[2], post[2];
+	VkImageCopy regions[2];
+	struct vpu_vk_image *src, *dst;
+	struct vpu_vk_job *job = NULL;
+	VkResult result;
+
+	if (!copy || !copy->ubwc_nv12_supported || !job_out)
+		return -ENOTSUP;
+	for (unsigned int i = 0; i < VPU_VK_MAX_JOBS; i++) {
+		if (!__atomic_load_n(&copy->jobs[i].in_use, __ATOMIC_ACQUIRE)) {
+			job = &copy->jobs[i];
+			break;
+		}
+	}
+	if (!job)
+		return -EAGAIN;
+
+	src = import_nv12_image(copy, src_key, src_fd, src_w, src_h,
+				src_pitch, src_uv_off,
+				DRM_FORMAT_MOD_LINEAR,
+				VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+	dst = import_nv12_image(copy, dst_key, dst_fd, dst_w, dst_h,
+				vk_align_up(dst_w, 128),
+				ubwc_nv12_y_total(dst_w, dst_h),
+				DRM_FORMAT_MOD_QCOM_COMPRESSED,
+				VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+	if (!src || !dst)
+		return -ENOTSUP;
+
+	if (vkResetFences(copy->device, 1, &job->fence) != VK_SUCCESS)
+		return -EIO;
+	if (vkResetCommandBuffer(job->command, 0) != VK_SUCCESS)
+		return -EIO;
+	if (vkBeginCommandBuffer(job->command, &begin) != VK_SUCCESS)
+		return -EIO;
+
+	memset(pre, 0, sizeof(pre));
+	memset(post, 0, sizeof(post));
+	pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	pre[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+	pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+	pre[0].dstQueueFamilyIndex = copy->queue_family;
+	pre[0].image = src->image;
+	pre[0].subresourceRange = (VkImageSubresourceRange){
+		VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1
+	};
+
+	pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+	pre[1].dstQueueFamilyIndex = copy->queue_family;
+	pre[1].image = dst->image;
+	pre[1].subresourceRange = (VkImageSubresourceRange){
+		VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1
+	};
+
+	vkCmdPipelineBarrier(job->command,
+		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, NULL, 0, NULL, 2, pre);
+
+	memset(regions, 0, sizeof(regions));
+	regions[0].srcSubresource = (VkImageSubresourceLayers){
+		VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1
+	};
+	regions[0].dstSubresource = (VkImageSubresourceLayers){
+		VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1
+	};
+	regions[0].extent = (VkExtent3D){ copy_w, copy_h, 1 };
+
+	regions[1].srcSubresource = (VkImageSubresourceLayers){
+		VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1
+	};
+	regions[1].dstSubresource = (VkImageSubresourceLayers){
+		VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1
+	};
+	regions[1].extent = (VkExtent3D){ (copy_w + 1u) / 2u, (copy_h + 1u) / 2u, 1 };
+
+	vkCmdCopyImage(job->command,
+		src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		2, regions);
+
+	post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	post[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	post[0].srcQueueFamilyIndex = copy->queue_family;
+	post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+	post[0].image = src->image;
+	post[0].subresourceRange = (VkImageSubresourceRange){
+		VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1
+	};
+
+	post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	post[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	post[1].srcQueueFamilyIndex = copy->queue_family;
+	post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+	post[1].image = dst->image;
+	post[1].subresourceRange = (VkImageSubresourceRange){
+		VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1
+	};
+
+	vkCmdPipelineBarrier(job->command,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+		0, 0, NULL, 0, NULL, 2, post);
+
+	if (vkEndCommandBuffer(job->command) != VK_SUCCESS)
+		return -EIO;
+	submit.pCommandBuffers = &job->command;
+	result = vkQueueSubmit(copy->queue, 1, &submit, job->fence);
+	if (result != VK_SUCCESS)
+		return -EIO;
+	__atomic_store_n(&job->in_use, 1, __ATOMIC_RELEASE);
+	*job_out = job;
+	return 0;
+}
+
+int
+vpu_vk_copy_nv12_to_ubwc(struct vpu_vk_copy *copy,
+			 uint64_t src_key, int src_fd,
+			 unsigned int src_w, unsigned int src_h,
+			 unsigned int src_pitch, unsigned int src_uv_off,
+			 uint64_t dst_key, int dst_fd,
+			 unsigned int dst_w, unsigned int dst_h,
+			 unsigned int copy_w, unsigned int copy_h)
+{
+	struct vpu_vk_job *job;
+	int ret;
+
+	if (!copy)
+		return -EINVAL;
+	pthread_mutex_lock(&copy->mutex);
+	ret = vpu_vk_copy_nv12_to_ubwc_submit_locked(copy, src_key, src_fd,
+						     src_w, src_h,
+						     src_pitch, src_uv_off,
+						     dst_key, dst_fd,
+						     dst_w, dst_h,
+						     copy_w, copy_h, &job);
+	pthread_mutex_unlock(&copy->mutex);
+	if (ret)
+		return ret;
+	do {
+		ret = vpu_vk_copy_job_wait(copy, job, UINT64_MAX);
+	} while (!ret);
+	if (ret < 0) {
+		pthread_mutex_lock(&copy->mutex);
+		(void)vkDeviceWaitIdle(copy->device);
+		pthread_mutex_unlock(&copy->mutex);
+	}
+	vpu_vk_copy_job_release(job);
+	return ret == 1 ? 0 : ret;
+}
+
 void
 vpu_vk_copy_destroy(struct vpu_vk_copy *copy)
 {
@@ -1146,6 +1323,21 @@ vpu_vk_copy_ubwc_nv12(struct vpu_vk_copy *copy,
 	(void)copy; (void)src_key; (void)src_fd; (void)src_w; (void)src_h;
 	(void)dst_key; (void)dst_fd; (void)dst_w; (void)dst_h;
 	(void)dst_pitch; (void)dst_uv_off; (void)copy_w; (void)copy_h;
+	return -ENOTSUP;
+}
+
+int
+vpu_vk_copy_nv12_to_ubwc(struct vpu_vk_copy *copy,
+			 uint64_t src_key, int src_fd,
+			 unsigned int src_w, unsigned int src_h,
+			 unsigned int src_pitch, unsigned int src_uv_off,
+			 uint64_t dst_key, int dst_fd,
+			 unsigned int dst_w, unsigned int dst_h,
+			 unsigned int copy_w, unsigned int copy_h)
+{
+	(void)copy; (void)src_key; (void)src_fd; (void)src_w; (void)src_h;
+	(void)src_pitch; (void)src_uv_off; (void)dst_key; (void)dst_fd;
+	(void)dst_w; (void)dst_h; (void)copy_w; (void)copy_h;
 	return -ENOTSUP;
 }
 

@@ -54,7 +54,7 @@
 #define DRM_FORMAT_GR1616	0x32335247	/* 'GR32' */
 #endif
 
-#define VPU_VAAPI_VERSION	"0.5.0"
+#define VPU_VAAPI_VERSION	"0.6.0"
 #define VPU_PUBLIC	__attribute__((visibility("default")))
 
 /* vtable needs a little state to hand out ids */
