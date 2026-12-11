@@ -151,9 +151,29 @@ surface_fill_black(int fd, void *map, unsigned int pitch,
 	return surface_fill_black_parallel(NULL, fd, map, pitch, height, fourcc);
 }
 
+static int
+surface_is_rgb32(unsigned int fourcc)
+{
+	switch (fourcc) {
+	case VA_FOURCC_BGRA:
+	case VA_FOURCC_BGRX:
+	case VA_FOURCC_RGBA:
+	case VA_FOURCC_RGBX:
+	case VA_FOURCC_ARGB:
+	case VA_FOURCC_XRGB:
+	case VA_FOURCC_ABGR:
+	case VA_FOURCC_XBGR:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 unsigned int
 surface_pitch(unsigned int width, unsigned int fourcc)
 {
+	if (surface_is_rgb32(fourcc))
+		return ALIGN_TO(width * 4u, 256);
 	unsigned int bytes = fourcc == VPU_PIXEL_FORMAT_P010 ? 2 : 1;
 	unsigned int alignment = fourcc == VPU_PIXEL_FORMAT_P010 ? 256 : 128;
 
@@ -1327,7 +1347,8 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 	 * node is root-only, which keeps local tests and CPU readback working.
 	 * Size with the negotiated linear NV12/P010 layout (128-byte
 	 * NV12 stride, 256-byte P010 stride, 32-aligned luma height). */
-	size = pitch * aligned_h * 3 / 2;
+	size = surface_is_rgb32(fourcc) ?
+	       (pitch * aligned_h) : (pitch * aligned_h * 3 / 2);
 	/* V4L2's NV12 allocation includes final page padding (e.g. VGA).
 	 * Retain that capacity in the stable PRIME backing as well. */
 	if (vpu_sc8180x_flexible())
@@ -1340,7 +1361,7 @@ surfaces_alloc_impl(struct vpu_surfaces *t, VASurfaceID id,
 		close(heap);
 	} else {
 		if (vpu_sc8180x_bringup()) {
-			if (size >= 5u * 1024u * 1024u &&
+			if (!surface_is_rgb32(fourcc) && size >= 5u * 1024u * 1024u &&
 			    prewarm_take(t, size, pitch, aligned_h, fourcc, &bfd, &map)) {
 				prewarmed = 1;
 			} else {
@@ -1562,6 +1583,12 @@ surface_initialize(struct vpu_surfaces *t, struct vpu_surface *s)
 
 	if (s->initialized)
 		return 0;
+	if (surface_is_rgb32(s->fourcc)) {
+		if (s->bmap && s->bmap != MAP_FAILED)
+			memset(s->bmap, 0, s->bsize);
+		s->initialized = 1;
+		return 0;
+	}
 	surface_layout(s, &pitch, &width, &height);
 	int ret = surface_fill_black_parallel(t, s->bfd, s->bmap, pitch, height, s->fourcc);
 	if (ret)

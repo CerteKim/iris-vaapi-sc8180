@@ -6,9 +6,25 @@
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 
+static int
+vpu_fourcc_is_rgb32(unsigned int fourcc)
+{
+	switch (fourcc) {
+	case VA_FOURCC_BGRA:
+	case VA_FOURCC_BGRX:
+	case VA_FOURCC_RGBA:
+	case VA_FOURCC_RGBX:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 static unsigned int
 vpu_surface_pitch(unsigned int width, unsigned int fourcc)
 {
+	if (vpu_fourcc_is_rgb32(fourcc))
+		return ALIGN(width * 4u, 256);
 	unsigned int bytes = fourcc == VA_FOURCC_P010 ? 2 : 1;
 	unsigned int alignment = fourcc == VA_FOURCC_P010 ? 256 : 128;
 
@@ -30,18 +46,69 @@ vpu_vaQueryImageFormats(VADriverContextP ctx, VAImageFormat *format_list,
 		.byte_order = VA_LSB_FIRST,
 		.bits_per_pixel = 24,
 	};
+	static const VAImageFormat bgra = {
+		.fourcc = VA_FOURCC_BGRA,
+		.byte_order = VA_LSB_FIRST,
+		.bits_per_pixel = 32,
+		.depth = 32,
+		.red_mask = 0x00ff0000,
+		.green_mask = 0x0000ff00,
+		.blue_mask = 0x000000ff,
+		.alpha_mask = 0xff000000,
+	};
+	static const VAImageFormat bgrx = {
+		.fourcc = VA_FOURCC_BGRX,
+		.byte_order = VA_LSB_FIRST,
+		.bits_per_pixel = 32,
+		.depth = 24,
+		.red_mask = 0x00ff0000,
+		.green_mask = 0x0000ff00,
+		.blue_mask = 0x000000ff,
+		.alpha_mask = 0x00000000,
+	};
+	static const VAImageFormat rgba = {
+		.fourcc = VA_FOURCC_RGBA,
+		.byte_order = VA_LSB_FIRST,
+		.bits_per_pixel = 32,
+		.depth = 32,
+		.red_mask = 0x000000ff,
+		.green_mask = 0x0000ff00,
+		.blue_mask = 0x00ff0000,
+		.alpha_mask = 0xff000000,
+	};
+	static const VAImageFormat rgbx = {
+		.fourcc = VA_FOURCC_RGBX,
+		.byte_order = VA_LSB_FIRST,
+		.bits_per_pixel = 32,
+		.depth = 24,
+		.red_mask = 0x000000ff,
+		.green_mask = 0x0000ff00,
+		.blue_mask = 0x00ff0000,
+		.alpha_mask = 0x00000000,
+	};
+	int n = 0;
 
 	if (!num_formats)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 	dd = vpu_drv_data(ctx);
 	if (!dd)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
-	if (format_list) {
-		format_list[0] = nv12;
-		if (dd->p010_supported)
-			format_list[1] = p010;
+	if (format_list)
+		format_list[n] = nv12;
+	n++;
+	if (dd->p010_supported) {
+		if (format_list)
+			format_list[n] = p010;
+		n++;
 	}
-	*num_formats = dd->p010_supported ? 2 : 1;
+	if (format_list) {
+		format_list[n] = bgra;
+		format_list[n + 1] = bgrx;
+		format_list[n + 2] = rgba;
+		format_list[n + 3] = rgbx;
+	}
+	n += 4;
+	*num_formats = n;
 	return VA_STATUS_SUCCESS;
 }
 
@@ -58,14 +125,17 @@ vpu_vaCreateImage(VADriverContextP ctx, VAImageFormat *format, int width,
 	if (dd->img_n >= 64)
 		return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
 	if (format->fourcc != VA_FOURCC_NV12 &&
-	    format->fourcc != VA_FOURCC_P010)
+	    format->fourcc != VA_FOURCC_P010 &&
+	    !vpu_fourcc_is_rgb32(format->fourcc))
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 	if (format->fourcc == VA_FOURCC_P010 && !dd->p010_supported)
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
 	/* Match the stable surface/CAPTURE layout used by the selected platform. */
 	pitch = vpu_surface_pitch(width, format->fourcc);
-	size = (unsigned int)pitch * ALIGN(height, 32) * 3 / 2;
+	size = vpu_fourcc_is_rgb32(format->fourcc) ?
+	       ((unsigned int)pitch * ALIGN(height, 32)) :
+	       ((unsigned int)pitch * ALIGN(height, 32) * 3 / 2);
 	dd->img_data[dd->img_n] = calloc(1, size);
 	if (!dd->img_data[dd->img_n])
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -82,11 +152,17 @@ vpu_vaCreateImage(VADriverContextP ctx, VAImageFormat *format, int width,
 	image->height = height;
 	image->format = *format;
 	image->data_size = size;
-	image->num_planes = 2;
-	image->pitches[0] = pitch;
-	image->pitches[1] = pitch;
-	image->offsets[0] = 0;
-	image->offsets[1] = (unsigned int)pitch * ALIGN(height, 32);
+	if (vpu_fourcc_is_rgb32(format->fourcc)) {
+		image->num_planes = 1;
+		image->pitches[0] = pitch;
+		image->offsets[0] = 0;
+	} else {
+		image->num_planes = 2;
+		image->pitches[0] = pitch;
+		image->pitches[1] = pitch;
+		image->offsets[0] = 0;
+		image->offsets[1] = (unsigned int)pitch * ALIGN(height, 32);
+	}
 	image->buf = bid;
 	dd->img_n++;
 	return VA_STATUS_SUCCESS;
@@ -119,13 +195,20 @@ vpu_vaDeriveImage(VADriverContextP ctx, VASurfaceID surface, VAImage *image)
 	image->height = h;
 	image->format.fourcc = fourcc;
 	image->format.byte_order = VA_LSB_FIRST;
-	image->format.bits_per_pixel = fourcc == VA_FOURCC_P010 ? 24 : 12;
+	image->format.bits_per_pixel = vpu_fourcc_is_rgb32(fourcc) ? 32 :
+				       (fourcc == VA_FOURCC_P010 ? 24 : 12);
 	image->data_size = size;
-	image->num_planes = 2;
-	image->pitches[0] = pitch;
-	image->pitches[1] = pitch;
-	image->offsets[0] = 0;
-	image->offsets[1] = pitch * h;
+	if (vpu_fourcc_is_rgb32(fourcc)) {
+		image->num_planes = 1;
+		image->pitches[0] = pitch;
+		image->offsets[0] = 0;
+	} else {
+		image->num_planes = 2;
+		image->pitches[0] = pitch;
+		image->pitches[1] = pitch;
+		image->offsets[0] = 0;
+		image->offsets[1] = pitch * h;
+	}
 	image->buf = bid;
 	return VA_STATUS_SUCCESS;
 }
@@ -209,12 +292,14 @@ vpu_vaGetImage(VADriverContextP ctx, VASurfaceID surface, int x, int y,
 		unsigned int img_h = dd->img_hs[img_i];
 		unsigned int img_pitch = vpu_surface_pitch(img_w, fourcc);
 		unsigned int img_chroma = img_pitch * ALIGN(img_h, 32);
-		unsigned int bytes = fourcc == VA_FOURCC_P010 ? 2 : 1;
+		unsigned int bytes = vpu_fourcc_is_rgb32(fourcc) ? 4 :
+				     (fourcc == VA_FOURCC_P010 ? 2 : 1);
 		unsigned int row_bytes;
 		const uint8_t *src;
 		uint8_t *d = dst;
 
-		if (x < 0 || y < 0 || (x | y | width | height) & 1 ||
+		if (x < 0 || y < 0 ||
+		    (!vpu_fourcc_is_rgb32(fourcc) && ((x | y | width | height) & 1)) ||
 		    width > img_w || height > img_h ||
 		    (unsigned int)x > cap_w || (unsigned int)y > cap_h ||
 		    width > cap_w - (unsigned int)x ||
@@ -226,12 +311,14 @@ vpu_vaGetImage(VADriverContextP ctx, VASurfaceID surface, int x, int y,
 		for (i = 0; i < (int)height; i++)
 			memcpy(d + (unsigned int)i * img_pitch,
 			       src + (unsigned int)i * pitch, row_bytes);
-		src = (const uint8_t *)mem + pitch * cap_h +
-		      (unsigned int)(y / 2) * pitch + (unsigned int)x * bytes;
-		d = dst + img_chroma;
-		for (i = 0; i < (int)(height / 2); i++)
-			memcpy(d + (unsigned int)i * img_pitch,
-			       src + (unsigned int)i * pitch, row_bytes);
+		if (!vpu_fourcc_is_rgb32(fourcc)) {
+			src = (const uint8_t *)mem + pitch * cap_h +
+			      (unsigned int)(y / 2) * pitch + (unsigned int)x * bytes;
+			d = dst + img_chroma;
+			for (i = 0; i < (int)(height / 2); i++)
+				memcpy(d + (unsigned int)i * img_pitch,
+				       src + (unsigned int)i * pitch, row_bytes);
+		}
 	}
 	return VA_STATUS_SUCCESS;
 }
@@ -273,11 +360,13 @@ vpu_vaPutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID image,
 	img_h = dd->img_hs[img_i];
 	img_pitch = vpu_surface_pitch(img_w, fourcc);
 	img_chroma = img_pitch * ALIGN(img_h, 32);
-	bytes = fourcc == VA_FOURCC_P010 ? 2 : 1;
+	bytes = vpu_fourcc_is_rgb32(fourcc) ? 4 :
+		(fourcc == VA_FOURCC_P010 ? 2 : 1);
 	copy_w = src_width < dest_width ? src_width : dest_width;
 	copy_h = src_height < dest_height ? src_height : dest_height;
 	if (src_x < 0 || src_y < 0 || dest_x < 0 || dest_y < 0 ||
-	    (src_x | src_y | dest_x | dest_y | copy_w | copy_h) & 1 ||
+	    (!vpu_fourcc_is_rgb32(fourcc) &&
+	     ((src_x | src_y | dest_x | dest_y | copy_w | copy_h) & 1)) ||
 	    (unsigned int)src_x + copy_w > img_w ||
 	    (unsigned int)src_y + copy_h > img_h ||
 	    (unsigned int)dest_x + copy_w > cap_w ||
@@ -297,10 +386,12 @@ vpu_vaPutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID image,
 		memcpy((uint8_t *)mem + (unsigned int)(dest_y + i) * pitch + (unsigned int)dest_x * bytes,
 		       src_base + (unsigned int)(src_y + i) * img_pitch + (unsigned int)src_x * bytes,
 		       row_bytes);
-	for (i = 0; i < (int)(copy_h / 2); i++)
-		memcpy((uint8_t *)mem + pitch * cap_h + (unsigned int)(dest_y / 2 + i) * pitch + (unsigned int)dest_x * bytes,
-		       src_base + img_chroma + (unsigned int)(src_y / 2 + i) * img_pitch + (unsigned int)src_x * bytes,
-		       row_bytes);
+	if (!vpu_fourcc_is_rgb32(fourcc)) {
+		for (i = 0; i < (int)(copy_h / 2); i++)
+			memcpy((uint8_t *)mem + pitch * cap_h + (unsigned int)(dest_y / 2 + i) * pitch + (unsigned int)dest_x * bytes,
+			       src_base + img_chroma + (unsigned int)(src_y / 2 + i) * img_pitch + (unsigned int)src_x * bytes,
+			       row_bytes);
+	}
 
 	if (sinfo.is_dmabuf && sinfo.fd >= 0) {
 		struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };

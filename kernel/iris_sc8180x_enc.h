@@ -19,21 +19,11 @@ struct sc_enc_progress {
 	u64 out_received;
 	u64 out_delivered;
 	u32 free_in_slots;
-	u32 ready_outputs;
+	u32 free_out_slots;
 	bool eos_sent;
 	bool eos_fbd_seen;
 	bool eos_delivered;
 	int error;
-};
-
-struct sc_enc_output_info {
-	u32 slot;
-	u32 offset;
-	u32 filled_len;
-	u32 flags;
-	u32 picture_type;
-	u64 timestamp;
-	bool eos;
 };
 
 struct vb2_v4l2_buffer;
@@ -46,11 +36,11 @@ int iris_sc_enc_submit_frame(struct iris_inst *inst, struct vb2_v4l2_buffer *src
 			     u32 src_plane_size, u32 bytesused,
 			     u32 src_w, u32 src_h, u32 src_stride,
 			     u64 timestamp_ns, bool *held_out);
+int iris_sc_enc_submit_capture(struct iris_inst *inst, struct vb2_v4l2_buffer *dst_vb,
+			       dma_addr_t dst_iova, u32 dst_plane_size);
 int iris_sc_enc_submit_eos(struct iris_inst *inst);
-int iris_sc_enc_pop_output(struct iris_inst *inst, void *dst, u32 dst_size,
-			   struct sc_enc_output_info *info);
-int iris_sc_enc_requeue_output(struct iris_inst *inst, u32 slot);
 void iris_sc_enc_drain_in_vbs(struct iris_inst *inst);
+void iris_sc_enc_drain_out_vbs(struct iris_inst *inst);
 void iris_sc_enc_fault(struct iris_inst *inst, int error);
 int iris_sc_enc_set_bitrate(struct iris_inst *inst, u32 bitrate);
 int iris_sc_enc_set_framerate(struct iris_inst *inst, u32 fps);

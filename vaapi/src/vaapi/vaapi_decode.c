@@ -27,25 +27,42 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 	struct vpu_config *cfg;
 	unsigned int max_width, max_height;
 
-	if (vpu_sc8180x_bringup() && !vpu_sc8180x_geometry(picture_width,picture_height))
-		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
 	dd = vpu_drv_data(ctx);
 	if (!dd)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	cfg = vpu_find_config(dd, config_id);
 	if (!cfg)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
-	if (vpu_sc8180x_bringup()) {
-		vpu_profile_max_dimensions(cfg->profile, &max_width, &max_height);
-		if ((unsigned int)picture_width > max_width ||
-		    (unsigned int)picture_height > max_height)
+	if (cfg->entrypoint != VAEntrypointVideoProc) {
+		if (vpu_sc8180x_bringup() && !vpu_sc8180x_geometry(picture_width, picture_height))
 			return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+		if (vpu_sc8180x_bringup()) {
+			vpu_profile_max_dimensions(cfg->profile, &max_width, &max_height);
+			if ((unsigned int)picture_width > max_width ||
+			    (unsigned int)picture_height > max_height)
+				return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+		}
 	}
 	t = vpu_ensure_surfs(dd);
 	if (!t)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	if (dd->n_engines >= VPU_MAX_ENGINES)
 		return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+
+	if (cfg->entrypoint == VAEntrypointVideoProc) {
+		struct vpu_vpp_ctx *vpp = vpu_vpp_create(dd->render_fd, t);
+
+		if (!vpp)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		dd->engines[dd->n_engines].ctx_id = ++dd->context_id;
+		dd->engines[dd->n_engines].dec = NULL;
+		dd->engines[dd->n_engines].enc = NULL;
+		dd->engines[dd->n_engines].vpp = vpp;
+		dd->engines[dd->n_engines].target = VA_INVALID_SURFACE;
+		dd->n_engines++;
+		*context_id = dd->context_id;
+		return VA_STATUS_SUCCESS;
+	}
 
 	if (cfg->entrypoint == VAEntrypointEncSlice) {
 		struct vpu_encode_ctx *enc = vpu_encode_create(cfg->profile,
@@ -59,6 +76,7 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 		dd->engines[dd->n_engines].ctx_id = ++dd->context_id;
 		dd->engines[dd->n_engines].dec = NULL;
 		dd->engines[dd->n_engines].enc = enc;
+		dd->engines[dd->n_engines].vpp = NULL;
 		dd->engines[dd->n_engines].target = VA_INVALID_SURFACE;
 		dd->n_engines++;
 		*context_id = dd->context_id;
@@ -88,6 +106,7 @@ vpu_vaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_widt
 	dd->engines[dd->n_engines].ctx_id = ++dd->context_id;
 	dd->engines[dd->n_engines].dec = eng;
 	dd->engines[dd->n_engines].enc = NULL;
+	dd->engines[dd->n_engines].vpp = NULL;
 	dd->engines[dd->n_engines].target = VA_INVALID_SURFACE;
 	dd->n_engines++;
 	*context_id = dd->context_id;
@@ -105,7 +124,9 @@ vpu_vaDestroyContext(VADriverContextP ctx, VAContextID context_id)
 	for (i = 0; i < dd->n_engines; i++) {
 		if (dd->engines[i].ctx_id != context_id)
 			continue;
-		if (dd->engines[i].enc) {
+		if (dd->engines[i].vpp) {
+			vpu_vpp_destroy(dd->engines[i].vpp);
+		} else if (dd->engines[i].enc) {
 			vpu_encode_destroy(dd->engines[i].enc);
 		} else if (dd->n_retired_vp9 < VPU_MAX_ENGINES &&
 			   vpu_decode_retain_vp9(dd->engines[i].dec)) {
@@ -133,6 +154,9 @@ vpu_vaBeginPicture(VADriverContextP ctx, VAContextID context_id,
 	if (!engine)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
 	engine->target = render_target;
+	if (engine->vpp)
+		return vpu_vpp_begin(engine->vpp, render_target) ?
+			VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
 	if (engine->enc)
 		return vpu_encode_begin(engine->enc, render_target) ?
 			VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
@@ -156,6 +180,18 @@ vpu_vaRenderPicture(VADriverContextP ctx, VAContextID context_id,
 	engine = vpu_context(dd, context_id);
 	if (!engine)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (engine->vpp) {
+		for (i = 0; i < num_buffers; i++) {
+			int idx = vpu_find_buffer(dd, buffers[i]);
+
+			if (idx < 0)
+				return VA_STATUS_ERROR_INVALID_BUFFER;
+			if (vpu_vpp_render(engine->vpp, dd->buf_types[idx],
+					   dd->buf_data[idx], dd->buf_sizes[idx]))
+				return VA_STATUS_ERROR_INVALID_BUFFER;
+		}
+		return VA_STATUS_SUCCESS;
+	}
 	if (engine->enc) {
 		for (i = 0; i < num_buffers; i++) {
 			int idx = vpu_find_buffer(dd, buffers[i]);
@@ -219,6 +255,9 @@ vpu_vaEndPicture(VADriverContextP ctx, VAContextID context_id)
 	engine = vpu_context(dd, context_id);
 	if (!engine)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	if (engine->vpp)
+		return vpu_vpp_end(engine->vpp) ?
+			VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
 	if (engine->enc) {
 		VABufferID cbid = vpu_encode_coded_buf_id(engine->enc);
 		int idx = vpu_find_buffer(dd, cbid);

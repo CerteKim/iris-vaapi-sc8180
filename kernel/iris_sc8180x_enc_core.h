@@ -49,6 +49,7 @@ struct sc_enc_state {
 	u32 width, height;
 	u32 stride, y_scanlines, uv_scanlines, yuv_size;
 	u32 fps;
+	bool is_ubwc;
 
 	u32 req_input_size, req_input_count;
 	u32 req_output_size, req_output_count;
@@ -56,8 +57,10 @@ struct sc_enc_state {
 	u32 in_count, in_buf_size;
 	u32 out_count, out_buf_size;
 	struct sc_enc_dma_buf in_bufs[SC_ENC_MAX_IN];
-	struct sc_enc_dma_buf out_bufs[SC_ENC_MAX_OUT];
 	struct vb2_v4l2_buffer *in_vbs[SC_ENC_MAX_IN];
+	struct vb2_v4l2_buffer *out_vbs[SC_ENC_MAX_OUT];
+	dma_addr_t out_iovas[SC_ENC_MAX_OUT];
+	u32 out_sizes[SC_ENC_MAX_OUT];
 	u64 zero_copy_frames;
 	u64 repack_frames;
 
@@ -84,11 +87,6 @@ struct sc_enc_state {
 	u32 out_seq;
 	u64 out_received;
 	u64 out_delivered;
-
-	struct sc_enc_output_info ready[SC_ENC_READY_CAP];
-	u32 ready_head;
-	u32 ready_tail;
-	u32 ready_count;
 
 	bool eos_sent;
 	u32 eos_slot;
@@ -330,8 +328,6 @@ static void sc_enc_free_dma(struct sc8180x_boot *b, struct sc8180x_session *s)
 	sc_enc_free_sec_persist(b, e);
 	for (i = 0; i < SC_ENC_MAX_IN; i++)
 		sc_enc_free_cached_buf(b->core.dev, &e->in_bufs[i]);
-	for (i = 0; i < SC_ENC_MAX_OUT; i++)
-		sc_enc_free_cached_buf(b->core.dev, &e->out_bufs[i]);
 	kfree(e);
 	s->enc = NULL;
 }
@@ -501,10 +497,12 @@ static int sc_enc_rx_ebd(struct sc8180x_boot *b, struct sc8180x_session *s, cons
 static int sc_enc_rx_fbd(struct sc8180x_boot *b, struct sc8180x_session *s, const u32 *reply)
 {
 	struct sc_enc_state *e = s->enc;
+	struct iris_inst *inst = s->inst;
+	struct vb2_v4l2_buffer *done_vb = NULL;
 	unsigned long flags;
 	u32 err, hflags, offset, filled_len, output_tag, pic_type, addr;
 	u64 ts_us;
-	u32 slot;
+	u32 slot, buf_size = 0;
 	bool stopping = READ_ONCE(s->cmd_expected) == HFI_MSG_SESSION_STOP;
 	bool matched = false;
 	bool is_eos;
@@ -534,16 +532,21 @@ static int sc_enc_rx_fbd(struct sc8180x_boot *b, struct sc8180x_session *s, cons
 	spin_lock_irqsave(&s->pipe_lock, flags);
 	for (slot = 0; slot < e->out_count; slot++) {
 		if ((e->out_in_fw_mask & BIT(slot)) && e->out_tags[slot] == output_tag) {
-			if (addr && addr != lower_32_bits(e->out_bufs[slot].iova)) {
+			if (addr && addr != lower_32_bits(e->out_iovas[slot])) {
 				spin_unlock_irqrestore(&s->pipe_lock, flags);
 				dev_err(b->core.dev,
 					"SC8180X ENC FBD iova mismatch sid=%u slot=%u got=%#x exp=%#x\n",
-					s->sid, slot, addr, lower_32_bits(e->out_bufs[slot].iova));
+					s->sid, slot, addr, lower_32_bits(e->out_iovas[slot]));
 				sc_capture_session_reject(b, s, reply, -EPROTO);
 				sc_session_fault(b, s, -EPROTO);
 				return 0;
 			}
 			e->out_in_fw_mask &= ~BIT(slot);
+			done_vb = e->out_vbs[slot];
+			e->out_vbs[slot] = NULL;
+			buf_size = e->out_sizes[slot];
+			e->out_iovas[slot] = 0;
+			e->out_sizes[slot] = 0;
 			matched = true;
 			break;
 		}
@@ -562,69 +565,104 @@ static int sc_enc_rx_fbd(struct sc8180x_boot *b, struct sc8180x_session *s, cons
 
 	if (stopping) {
 		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		if (done_vb)
+			v4l2_m2m_buf_done(done_vb, VB2_BUF_STATE_ERROR);
 		return 0;
 	}
 
-	if ((u64)offset + filled_len > e->out_bufs[slot].size) {
+	if ((u64)offset + filled_len > buf_size) {
 		spin_unlock_irqrestore(&s->pipe_lock, flags);
 		dev_err(b->core.dev,
 			"SC8180X ENC FBD overflow sid=%u offset=%u len=%u buf=%u\n",
-			s->sid, offset, filled_len, e->out_bufs[slot].size);
+			s->sid, offset, filled_len, buf_size);
+		if (done_vb)
+			v4l2_m2m_buf_done(done_vb, VB2_BUF_STATE_ERROR);
 		sc_capture_session_reject(b, s, reply, -EOVERFLOW);
 		sc_session_fault(b, s, -EOVERFLOW);
 		return 0;
 	}
 
-	if (e->ready_count >= SC_ENC_READY_CAP) {
-		spin_unlock_irqrestore(&s->pipe_lock, flags);
-		sc_session_fault(b, s, -EOVERFLOW);
-		return 0;
-	}
-
-	e->ready[e->ready_tail] = (struct sc_enc_output_info){
-		.slot = slot,
-		.offset = offset,
-		.filled_len = filled_len,
-		.flags = hflags,
-		.picture_type = pic_type,
-		.timestamp = ts_us * 1000ULL,
-		.eos = is_eos,
-	};
-	e->ready_tail = (e->ready_tail + 1u) % SC_ENC_READY_CAP;
-	e->ready_count++;
 	if (filled_len) {
 		e->out_received++;
+		e->out_delivered++;
 		WRITE_ONCE(b->frame_outputs, b->frame_outputs + 1);
 	}
 	if (is_eos) {
 		e->eos_fbd_seen = true;
+		e->eos_delivered = true;
 		WRITE_ONCE(b->eos_fbds, b->eos_fbds + 1);
+		WRITE_ONCE(b->eos_completed, b->eos_completed + 1);
 	}
 	spin_unlock_irqrestore(&s->pipe_lock, flags);
 
-	iris_sc_enc_wake(s->inst);
+	if (done_vb) {
+		struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+
+		done_vb->vb2_buf.planes[0].data_offset = offset;
+		vb2_set_plane_payload(&done_vb->vb2_buf, 0, offset + filled_len);
+		done_vb->vb2_buf.timestamp = filled_len ? ts_us * 1000ULL : 0;
+		done_vb->field = V4L2_FIELD_NONE;
+		done_vb->sequence = inst->sequence_cap++;
+		done_vb->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+				    V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST);
+		if (filled_len) {
+			if ((hflags & HFI_BUFFERFLAG_SYNCFRAME) ||
+			    pic_type == HFI_GEN1_PICTURE_I ||
+			    pic_type == HFI_GEN1_PICTURE_IDR)
+				done_vb->flags |= V4L2_BUF_FLAG_KEYFRAME;
+			else if (pic_type == HFI_GEN1_PICTURE_B)
+				done_vb->flags |= V4L2_BUF_FLAG_BFRAME;
+			else
+				done_vb->flags |= V4L2_BUF_FLAG_PFRAME;
+		}
+		if (is_eos) {
+			done_vb->flags |= V4L2_BUF_FLAG_LAST;
+			inst->sc_drain_finished = true;
+			v4l2_event_queue_fh(&inst->fh, &eos);
+			v4l2_m2m_mark_stopped(inst->m2m_ctx);
+		}
+		v4l2_m2m_buf_done(done_vb, VB2_BUF_STATE_DONE);
+	}
+
+	iris_sc_enc_wake(inst);
 	return 0;
 }
 
-static int sc_enc_send_prop(struct sc8180x_boot *b, struct sc8180x_session *s,
-			    const u32 *words, u32 bytes)
+struct sc_enc_prop_pkt {
+	const u32 *words;
+	u32 bytes;
+};
+
+/* Enqueue a batch of SET_PROPERTY packets with a single doorbell + single wait. */
+static int sc_enc_send_prop_batch(struct sc8180x_boot *b, struct sc8180x_session *s,
+				  const struct sc_enc_prop_pkt *pkts, unsigned int count)
 {
 	struct iris_core *c = &b->core;
 	u32 target_widx = 0;
+	unsigned int i;
 	int ret;
 
+	if (!count)
+		return 0;
 	ret = READ_ONCE(b->irq_error);
 	if (ret)
 		return ret;
 	if (READ_ONCE(s->failed))
 		return READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
-	WRITE_ONCE(s->last_config_property, words[4]);
-	WRITE_ONCE(s->last_config_port, bytes >= 24 ? words[5] : 0);
-	WRITE_ONCE(b->last_config_property, words[4]);
-	WRITE_ONCE(b->last_config_port, bytes >= 24 ? words[5] : 0);
 
 	mutex_lock(&c->lock);
-	ret = iris_hfi_queue_cmd_write_locked(c, (void *)words, bytes);
+	for (i = 0; i < count && !ret; i++) {
+		const u32 *words = pkts[i].words;
+		u32 bytes = pkts[i].bytes;
+
+		WRITE_ONCE(s->last_config_property, words[4]);
+		WRITE_ONCE(s->last_config_port, bytes >= 24 ? words[5] : 0);
+		WRITE_ONCE(b->last_config_property, words[4]);
+		WRITE_ONCE(b->last_config_port, bytes >= 24 ? words[5] : 0);
+		ret = (i + 1u == count) ?
+			iris_hfi_queue_cmd_write_locked(c, (void *)words, bytes) :
+			iris_hfi_queue_cmd_enqueue_locked(c, (void *)words, bytes);
+	}
 	if (!ret)
 		target_widx = READ_ONCE(c->command_queue.qhdr->write_idx);
 	mutex_unlock(&c->lock);
@@ -637,8 +675,8 @@ static int sc_enc_send_prop(struct sc8180x_boot *b, struct sc8180x_session *s,
 	}
 	if (ret)
 		dev_err(c->dev,
-			"SC8180X ENC SET_PROPERTY sid=%u prop=%#x bytes=%u failed ret=%d\n",
-			words[2], words[4], bytes, ret);
+			"SC8180X ENC SET_PROPERTY batch sid=%u last_prop=%#x failed ret=%d\n",
+			s->sid, READ_ONCE(s->last_config_property), ret);
 	return ret;
 }
 
@@ -799,7 +837,8 @@ static int sc_enc_config_props(struct sc8180x_boot *b, struct sc8180x_session *s
 				   HFI_BUFFER_OUTPUT, e->width, e->height };
 		u32 p_fmt[] = { 28, 0x11001, sid, 1,
 				HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
-				HFI_BUFFER_INPUT, HFI_COLOR_FORMAT_NV12 };
+				HFI_BUFFER_INPUT,
+				e->is_ubwc ? HFI_COLOR_FORMAT_NV12_UBWC : HFI_COLOR_FORMAT_NV12 };
 		u32 p_fps[] = { 28, 0x11001, sid, 1, HFI_PROPERTY_CONFIG_FRAME_RATE,
 				HFI_BUFFER_OUTPUT, e->fps << 16 };
 		u32 p_pl[] = { 28, 0x11001, sid, 1, HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT,
@@ -821,42 +860,35 @@ static int sc_enc_config_props(struct sc8180x_boot *b, struct sc8180x_session *s
 				 min_qp | (min_qp << 8) | (min_qp << 16), 0xff, 7, 0, 0, 0,
 				 max_qp | (max_qp << 8) | (max_qp << 16), 0xff, 7, 0, 0, 0,
 				 0, 0, 0, 0 };
+		struct sc_enc_prop_pkt batch[16];
+		unsigned int n = 0;
 
-		ret = sc_enc_send_prop(b, s, p_core, sizeof(p_core));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_wmode, sizeof(p_wmode));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_stride, sizeof(p_stride));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_in_sz, sizeof(p_in_sz));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_out_sz, sizeof(p_out_sz));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_fmt, sizeof(p_fmt));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_fps, sizeof(p_fps));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_pl, sizeof(p_pl));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_rc, sizeof(p_rc));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_br, sizeof(p_br));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_gop, sizeof(p_gop));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_hdr, sizeof(p_hdr));
-		if (!ret && e->hfi_codec == HFI_VIDEO_CODEC_H264)
-			ret = sc_enc_send_prop(b, s, p_ent, sizeof(p_ent));
-		if (!ret)
-			ret = sc_enc_send_prop(b, s, p_qp, sizeof(p_qp));
+		batch[n++] = (struct sc_enc_prop_pkt){ p_core, sizeof(p_core) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_wmode, sizeof(p_wmode) };
+		if (!e->is_ubwc)
+			batch[n++] = (struct sc_enc_prop_pkt){ p_stride, sizeof(p_stride) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_in_sz, sizeof(p_in_sz) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_out_sz, sizeof(p_out_sz) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_fmt, sizeof(p_fmt) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_fps, sizeof(p_fps) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_pl, sizeof(p_pl) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_rc, sizeof(p_rc) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_br, sizeof(p_br) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_gop, sizeof(p_gop) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_hdr, sizeof(p_hdr) };
+		if (e->hfi_codec == HFI_VIDEO_CODEC_H264)
+			batch[n++] = (struct sc_enc_prop_pkt){ p_ent, sizeof(p_ent) };
+		batch[n++] = (struct sc_enc_prop_pkt){ p_qp, sizeof(p_qp) };
+
+		ret = sc_enc_send_prop_batch(b, s, batch, n);
 	}
 
 	mutex_lock(&inst->lock);
 	if (!ret)
 		WRITE_ONCE(b->session_configs, b->session_configs + 1);
 	dev_info(b->core.dev,
-		 "SC8180X ENC config sid=%u codec=%#x %ux%u@%u wmode=%u br=%u rc=%#x gop=%u pl=%#x/%#x ret=%d\n",
-		 sid, e->hfi_codec, e->width, e->height, e->fps,
+		 "SC8180X ENC config sid=%u codec=%#x %ux%u@%u ubwc=%u wmode=%u br=%u rc=%#x gop=%u pl=%#x/%#x ret=%d\n",
+		 sid, e->hfi_codec, e->width, e->height, e->fps, e->is_ubwc ? 1u : 0u,
 		 READ_ONCE(sc_enc_work_mode) == 2u ? 2u : 1u,
 		 bitrate, rc_mode, gop, profile, level, ret);
 	return ret;
@@ -873,14 +905,15 @@ static int sc_enc_set_buf_counts(struct sc8180x_boot *b, struct sc8180x_session 
 			    HFI_BUFFER_OUTPUT, e->out_count, e->out_count };
 	u32 p_out_sz[] = { 28, 0x11001, sid, 1, HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL,
 			   HFI_BUFFER_OUTPUT, e->out_buf_size };
+	const struct sc_enc_prop_pkt batch[3] = {
+		{ p_in_cnt, sizeof(p_in_cnt) },
+		{ p_out_cnt, sizeof(p_out_cnt) },
+		{ p_out_sz, sizeof(p_out_sz) },
+	};
 	int ret;
 
 	mutex_unlock(&inst->lock);
-	ret = sc_enc_send_prop(b, s, p_in_cnt, sizeof(p_in_cnt));
-	if (!ret)
-		ret = sc_enc_send_prop(b, s, p_out_cnt, sizeof(p_out_cnt));
-	if (!ret)
-		ret = sc_enc_send_prop(b, s, p_out_sz, sizeof(p_out_sz));
+	ret = sc_enc_send_prop_batch(b, s, batch, ARRAY_SIZE(batch));
 	mutex_lock(&inst->lock);
 	return ret;
 }
@@ -966,78 +999,6 @@ static int sc_enc_alloc_internal(struct sc8180x_boot *b, struct sc8180x_session 
 	return ret;
 }
 
-static int sc_enc_alloc_rings(struct sc8180x_boot *b, struct sc8180x_session *s)
-{
-	struct iris_core *c = &b->core;
-	struct sc_enc_state *e = s->enc;
-	unsigned int i;
-	int ret;
-
-	/* Input buffers are allocated lazily on repack fallback; zero-copy
-	 * DMA-BUF / aligned MMAP sessions submit vb2 IOVAs directly without
-	 * allocating duplicate input ring buffers. Output ring uses cacheable
-	 * DMA_FROM_DEVICE pages for fast CPU bitstream reads at up to 160 Mbps. */
-	for (i = 0; i < e->out_count; i++) {
-		ret = sc_enc_alloc_cached_buf(c->dev, &e->out_bufs[i],
-					      e->out_buf_size, DMA_BIDIRECTIONAL);
-		if (ret)
-			return ret;
-	}
-	return 0;
-}
-
-static int sc_enc_prime_outputs(struct sc8180x_boot *b, struct sc8180x_session *s,
-				struct iris_inst *inst)
-{
-	struct iris_core *c = &b->core;
-	struct iris_hfi_queue_header *qhdr = c->command_queue.qhdr;
-	struct sc_enc_state *e = s->enc;
-	unsigned long flags;
-	u32 slot, target_widx = 0;
-	int ret = 0;
-
-	WRITE_ONCE(s->dma_owned, true);
-	mutex_unlock(&inst->lock);
-	mutex_lock(&c->lock);
-	for (slot = 0; slot < e->out_count; slot++) {
-		u32 tag = SC_ENC_OUT_TAG_BASE + slot;
-		u32 pkt[11] = {
-			44, HFI_CMD_SESSION_FILL_BUFFER, inst->session_id,
-			0 /* stream_id */, 0 /* offset */, e->out_buf_size,
-			0 /* filled_len */, tag, lower_32_bits(e->out_bufs[slot].iova),
-			0, 0,
-		};
-
-		spin_lock_irqsave(&s->pipe_lock, flags);
-		e->out_tags[slot] = tag;
-		e->out_in_fw_mask |= BIT(slot);
-		spin_unlock_irqrestore(&s->pipe_lock, flags);
-
-		ret = (slot + 1u == e->out_count) ?
-			iris_hfi_queue_cmd_write_locked(c, pkt, sizeof(pkt)) :
-			iris_hfi_queue_cmd_enqueue_locked(c, pkt, sizeof(pkt));
-		if (ret)
-			break;
-		b->pool_submitted++;
-	}
-	e->out_seq = 1;
-	if (!ret)
-		target_widx = READ_ONCE(qhdr->write_idx);
-	mutex_unlock(&c->lock);
-	if (!ret)
-		ret = sc_wait_cmd_consumed(b, s, target_widx);
-	mutex_lock(&inst->lock);
-	if (READ_ONCE(b->irq_error))
-		ret = READ_ONCE(b->irq_error);
-	if (!ret && READ_ONCE(s->failed))
-		ret = READ_ONCE(s->result) ? READ_ONCE(s->result) : -EIO;
-	if (!ret) {
-		WRITE_ONCE(s->frame_armed, true);
-		WRITE_ONCE(b->session_fills, b->session_fills + 1);
-	}
-	return ret;
-}
-
 int iris_sc_enc_session_open(struct iris_inst *inst)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
@@ -1116,10 +1077,13 @@ int iris_sc_enc_session_open(struct iris_inst *inst)
 	e->width = w;
 	e->height = h;
 	e->fps = fps;
+	e->is_ubwc = (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C);
 	e->stride = ALIGN(w, 128u);
 	e->y_scanlines = ALIGN(h, 32u);
 	e->uv_scanlines = e->y_scanlines / 2u;
-	e->yuv_size = ALIGN(e->stride * (e->y_scanlines + e->uv_scanlines), PAGE_SIZE);
+	e->yuv_size = e->is_ubwc ?
+		      inst->fmt_src->fmt.pix_mp.plane_fmt[0].sizeimage :
+		      ALIGN(e->stride * (e->y_scanlines + e->uv_scanlines), PAGE_SIZE);
 
 	/* Populate s->format so sc_recalc_perf() scales clocks & BW cleanly. */
 	s->format.codec = hfi_codec;
@@ -1146,7 +1110,10 @@ int iris_sc_enc_session_open(struct iris_inst *inst)
 	sc_recalc_perf(b, "enc-open");
 	mutex_unlock(&b->session_lock);
 
-	ret = sc_session_command(b, s, inst, true);
+	if (e->is_ubwc)
+		ret = sc_sys_set_ubwc_config(b, s, inst);
+	if (!ret)
+		ret = sc_session_command(b, s, inst, true);
 	if (!ret)
 		ret = sc_enc_config_props(b, s, inst);
 	if (!ret)
@@ -1162,15 +1129,15 @@ int iris_sc_enc_session_open(struct iris_inst *inst)
 
 		e->in_count = clamp_t(u32, max(e->req_input_count, 4u), 4u, SC_ENC_MAX_IN);
 		e->out_count = clamp_t(u32, max(e->req_output_count, 4u), 4u, SC_ENC_MAX_OUT);
+		if (e->is_ubwc && e->req_input_size)
+			e->yuv_size = e->req_input_size;
 		e->in_buf_size = ALIGN(max(e->req_input_size, e->yuv_size), PAGE_SIZE);
 		e->out_buf_size = ALIGN(max(e->req_output_size, cap_sz), PAGE_SIZE);
 		if (!e->in_buf_size || e->in_buf_size > SC_ENC_MAX_BUF_BYTES ||
 		    !e->out_buf_size || e->out_buf_size > SC_ENC_MAX_BUF_BYTES) {
 			ret = -E2BIG;
 		} else {
-			need = (u64)e->in_count * e->in_buf_size +
-			       (u64)e->out_count * e->out_buf_size +
-			       s->req_internal[0] + s->req_internal[1] +
+			need = s->req_internal[0] + s->req_internal[1] +
 			       s->req_internal[2] + s->req_internal[3] + s->req_internal[4];
 			mutex_lock(&b->session_lock);
 			if (b->total_iova_bytes + need > SC_TOTAL_IOVA_BUDGET) {
@@ -1190,13 +1157,13 @@ int iris_sc_enc_session_open(struct iris_inst *inst)
 	if (!ret)
 		ret = sc_enc_alloc_internal(b, s, inst);
 	if (!ret)
-		ret = sc_enc_alloc_rings(b, s);
-	if (!ret)
 		ret = sc_session_load(b, s, inst);
 	if (!ret)
 		ret = sc_session_start(b, s, inst);
-	if (!ret)
-		ret = sc_enc_prime_outputs(b, s, inst);
+	if (!ret) {
+		WRITE_ONCE(s->dma_owned, true);
+		WRITE_ONCE(s->frame_armed, true);
+	}
 
 	WRITE_ONCE(b->session_result, ret);
 	if (ret) {
@@ -1259,6 +1226,30 @@ void iris_sc_enc_drain_in_vbs(struct iris_inst *inst)
 	}
 }
 
+void iris_sc_enc_drain_out_vbs(struct iris_inst *inst)
+{
+	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
+	struct sc_enc_state *e = (s && s->is_encoder) ? s->enc : NULL;
+	unsigned long flags;
+	unsigned int i;
+
+	if (!e)
+		return;
+	for (i = 0; i < SC_ENC_MAX_OUT; i++) {
+		struct vb2_v4l2_buffer *vb;
+
+		spin_lock_irqsave(&s->pipe_lock, flags);
+		vb = e->out_vbs[i];
+		e->out_vbs[i] = NULL;
+		e->out_iovas[i] = 0;
+		e->out_sizes[i] = 0;
+		e->out_in_fw_mask &= ~BIT(i);
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		if (vb)
+			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+	}
+}
+
 static int sc_enc_session_close_locked(struct sc8180x_boot *b, struct sc8180x_session *s,
 				       struct iris_inst *inst)
 {
@@ -1276,9 +1267,11 @@ static int sc_enc_session_close_locked(struct sc8180x_boot *b, struct sc8180x_se
 	}
 	if (e) {
 		iris_sc_enc_drain_in_vbs(inst);
+		iris_sc_enc_drain_out_vbs(inst);
 		dev_info(b->core.dev,
-			 "SC8180X ENC summary sid=%u codec=%#x %ux%u@%u in=%llu/%llu(zc=%llu,cp=%llu) out=%llu/%llu ret=%d\n",
+			 "SC8180X ENC summary sid=%u codec=%#x %ux%u@%u ubwc=%u in=%llu/%llu(zc=%llu,cp=%llu) out=%llu/%llu(zc) ret=%d\n",
 			 inst->session_id, e->hfi_codec, e->width, e->height, e->fps,
+			 e->is_ubwc ? 1u : 0u,
 			 e->in_submitted, e->in_acked, e->zero_copy_frames, e->repack_frames,
 			 e->out_received, e->out_delivered, ret);
 	}
@@ -1305,7 +1298,8 @@ void iris_sc_enc_progress(struct iris_inst *inst, struct sc_enc_progress *out)
 	out->out_delivered = e->out_delivered;
 	out->free_in_slots = e->in_count > hweight32(e->in_busy_mask) ?
 			     e->in_count - hweight32(e->in_busy_mask) : 0;
-	out->ready_outputs = e->ready_count;
+	out->free_out_slots = e->out_count > hweight32(e->out_in_fw_mask) ?
+			      e->out_count - hweight32(e->out_in_fw_mask) : 0;
 	out->eos_sent = e->eos_sent;
 	out->eos_fbd_seen = e->eos_fbd_seen;
 	out->eos_delivered = e->eos_delivered;
@@ -1397,7 +1391,8 @@ int iris_sc_enc_submit_frame(struct iris_inst *inst, struct vb2_v4l2_buffer *src
 		    src_iova <= SC_ENC_IOVA_MAX - e->in_buf_size &&
 		    src_plane_size >= e->in_buf_size &&
 		    src_w == e->width && src_h == e->height &&
-		    src_stride == e->stride && bytesused >= e->yuv_size;
+		    (e->is_ubwc || src_stride == e->stride) &&
+		    bytesused >= e->yuv_size;
 
 	spin_lock_irqsave(&s->pipe_lock, flags);
 	for (slot = 0; slot < e->in_count; slot++) {
@@ -1566,63 +1561,21 @@ int iris_sc_enc_submit_eos(struct iris_inst *inst)
 	return ret;
 }
 
-int iris_sc_enc_pop_output(struct iris_inst *inst, void *dst, u32 dst_size,
-			   struct sc_enc_output_info *info)
+int iris_sc_enc_submit_capture(struct iris_inst *inst, struct vb2_v4l2_buffer *dst_vb,
+			       dma_addr_t dst_iova, u32 dst_plane_size)
 {
 	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
 	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
 	struct sc_enc_state *e;
 	unsigned long flags;
-
-	if (!s || !s->is_encoder || !s->enc)
-		return -EIO;
-	e = s->enc;
-
-	spin_lock_irqsave(&s->pipe_lock, flags);
-	if (!e->ready_count) {
-		spin_unlock_irqrestore(&s->pipe_lock, flags);
-		return -EAGAIN;
-	}
-	*info = e->ready[e->ready_head];
-	e->ready_head = (e->ready_head + 1u) % SC_ENC_READY_CAP;
-	e->ready_count--;
-	if (info->filled_len)
-		e->out_delivered++;
-	if (info->eos) {
-		e->eos_delivered = true;
-		WRITE_ONCE(b->eos_completed, b->eos_completed + 1);
-	}
-	spin_unlock_irqrestore(&s->pipe_lock, flags);
-
-	if (info->filled_len) {
-		if (!dst || info->filled_len > dst_size ||
-		    info->slot >= e->out_count ||
-		    (u64)info->offset + info->filled_len > e->out_bufs[info->slot].size)
-			return -EOVERFLOW;
-		dma_sync_sgtable_for_cpu(b->core.dev, e->out_bufs[info->slot].sgt,
-					 DMA_BIDIRECTIONAL);
-		invalidate_kernel_vmap_range(e->out_bufs[info->slot].cpu,
-					     PAGE_ALIGN(info->offset + info->filled_len));
-		memcpy(dst, (const u8 *)e->out_bufs[info->slot].cpu + info->offset,
-		       info->filled_len);
-	}
-	return 0;
-}
-
-int iris_sc_enc_requeue_output(struct iris_inst *inst, u32 slot)
-{
-	struct sc8180x_boot *b = container_of(inst->core, struct sc8180x_boot, core);
-	struct sc8180x_session *s = READ_ONCE(inst->sc_session);
-	struct sc_enc_state *e;
-	unsigned long flags;
-	u32 tag;
-	u32 pkt[11];
+	u32 slot, tag, pkt[11];
 	int ret;
 
-	if (!s || !s->is_encoder || !s->enc)
+	if (!s || !s->is_encoder || !s->enc || !dst_vb)
 		return -EIO;
 	e = s->enc;
-	if (slot >= e->out_count)
+	if (!dst_iova || dst_plane_size < e->req_output_size ||
+	    dst_iova < SC_ENC_IOVA_MIN || dst_iova > SC_ENC_IOVA_MAX - dst_plane_size)
 		return -EINVAL;
 
 	mutex_lock(&b->core.lock);
@@ -1631,38 +1584,52 @@ int iris_sc_enc_requeue_output(struct iris_inst *inst, u32 slot)
 	    e->eos_fbd_seen) {
 		spin_unlock_irqrestore(&s->pipe_lock, flags);
 		mutex_unlock(&b->core.lock);
-		return 0;
+		return -EIO;
+	}
+	for (slot = 0; slot < e->out_count; slot++) {
+		if (!(e->out_in_fw_mask & BIT(slot)))
+			break;
+	}
+	if (slot >= e->out_count) {
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		mutex_unlock(&b->core.lock);
+		return -EAGAIN;
 	}
 	tag = SC_ENC_OUT_TAG_BASE + e->out_seq * SC_ENC_MAX_OUT + slot;
 	e->out_seq++;
 	e->out_tags[slot] = tag;
+	e->out_vbs[slot] = dst_vb;
+	e->out_iovas[slot] = dst_iova;
+	e->out_sizes[slot] = dst_plane_size;
 	e->out_in_fw_mask |= BIT(slot);
 	spin_unlock_irqrestore(&s->pipe_lock, flags);
-
-	flush_kernel_vmap_range(e->out_bufs[slot].cpu, e->out_bufs[slot].size);
-	dma_sync_sgtable_for_device(b->core.dev, e->out_bufs[slot].sgt,
-				    DMA_BIDIRECTIONAL);
 
 	pkt[0] = 44;
 	pkt[1] = HFI_CMD_SESSION_FILL_BUFFER;
 	pkt[2] = s->sid;
 	pkt[3] = 0;
 	pkt[4] = 0;
-	pkt[5] = e->out_buf_size;
+	pkt[5] = dst_plane_size;
 	pkt[6] = 0;
 	pkt[7] = tag;
-	pkt[8] = lower_32_bits(e->out_bufs[slot].iova);
+	pkt[8] = lower_32_bits(dst_iova);
 	pkt[9] = 0;
 	pkt[10] = 0;
 
 	ret = iris_hfi_queue_cmd_write_locked(&b->core, pkt, sizeof(pkt));
-	if (!ret) {
+	if (ret) {
+		spin_lock_irqsave(&s->pipe_lock, flags);
+		e->out_in_fw_mask &= ~BIT(slot);
+		e->out_vbs[slot] = NULL;
+		e->out_iovas[slot] = 0;
+		e->out_sizes[slot] = 0;
+		spin_unlock_irqrestore(&s->pipe_lock, flags);
+		sc_session_fault(b, s, ret);
+	} else {
 		b->pool_submitted++;
 		b->pool_requeues++;
 	}
 	mutex_unlock(&b->core.lock);
-	if (ret)
-		sc_session_fault(b, s, ret);
 	return ret;
 }
 

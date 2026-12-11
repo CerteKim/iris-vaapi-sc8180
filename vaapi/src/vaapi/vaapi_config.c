@@ -95,6 +95,9 @@ vpu_vaQueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list,
 			profile_list[count] = profile;
 		count++;
 	}
+	if (profile_list)
+		profile_list[count] = VAProfileNone;
+	count++;
 	*num_profiles = count;
 	return VA_STATUS_SUCCESS;
 }
@@ -112,6 +115,12 @@ vpu_vaQueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
 	dd = vpu_drv_data(ctx);
 	if (!dd)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	if (profile == VAProfileNone) {
+		if (entrypoint_list)
+			entrypoint_list[0] = VAEntrypointVideoProc;
+		*num_entrypoints = 1;
+		return VA_STATUS_SUCCESS;
+	}
 	if (!vpu_profile_supported(dd, profile)) {
 		*num_entrypoints = 0;
 		return VA_STATUS_SUCCESS;
@@ -138,6 +147,27 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
 	unsigned int max_width, max_height;
 	int i;
 
+	if (entrypoint == VAEntrypointVideoProc && profile == VAProfileNone) {
+		if (num_attribs < 0 || (num_attribs && !attrib_list))
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		for (i = 0; i < num_attribs; i++) {
+			switch (attrib_list[i].type) {
+			case VAConfigAttribRTFormat:
+				attrib_list[i].value = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32;
+				break;
+			case VAConfigAttribMaxPictureWidth:
+				attrib_list[i].value = 4096;
+				break;
+			case VAConfigAttribMaxPictureHeight:
+				attrib_list[i].value = 4096;
+				break;
+			default:
+				attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
+				break;
+			}
+		}
+		return VA_STATUS_SUCCESS;
+	}
 	if (entrypoint != VAEntrypointVLD &&
 	    !(entrypoint == VAEntrypointEncSlice && vpu_encode_profile_supported(profile)))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
@@ -222,6 +252,29 @@ vpu_vaCreateConfig(VADriverContextP ctx, VAProfile profile,
 	uint32_t rc_mode = VA_RC_VBR;
 	int i;
 
+	if (entrypoint == VAEntrypointVideoProc && profile == VAProfileNone) {
+		if (!config_id)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		if (num_attribs < 0 || (num_attribs && !attrib_list))
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		dd = vpu_drv_data(ctx);
+		if (!dd)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		if (dd->n_configs >= VPU_MAX_CONFIGS)
+			return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+		for (i = 0; i < num_attribs; i++) {
+			if (attrib_list[i].type == VAConfigAttribRTFormat &&
+			    !(attrib_list[i].value & (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32)))
+				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+		}
+		*config_id = ++dd->config_id;
+		dd->configs[dd->n_configs].id = *config_id;
+		dd->configs[dd->n_configs].profile = VAProfileNone;
+		dd->configs[dd->n_configs].entrypoint = VAEntrypointVideoProc;
+		dd->configs[dd->n_configs].rc_mode = 0;
+		dd->n_configs++;
+		return VA_STATUS_SUCCESS;
+	}
 	if (entrypoint != VAEntrypointVLD &&
 	    !(entrypoint == VAEntrypointEncSlice && vpu_encode_profile_supported(profile)))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
@@ -300,7 +353,9 @@ vpu_vaQueryConfigAttributes(VADriverContextP ctx, VAConfigID config_id,
 		/* num_attribs is an output here (clients pass uninitialized
 		 * garbage); always report one supported RT format. */
 		attrib_list[0].type = VAConfigAttribRTFormat;
-		attrib_list[0].value = vpu_profile_rt_format(cfg->profile);
+		attrib_list[0].value = cfg->entrypoint == VAEntrypointVideoProc ?
+			(VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32) :
+			vpu_profile_rt_format(cfg->profile);
 		*num_attribs = 1;
 	} else {
 		*num_attribs = 1;

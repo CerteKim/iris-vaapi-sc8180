@@ -188,16 +188,24 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 		return ret;
 
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	dst_vq->io_modes = inst->core->sc8180x_host_buffers ? VB2_MMAP : VB2_MMAP | VB2_DMABUF;
+	dst_vq->io_modes = (inst->core->sc8180x_host_buffers && inst->domain != ENCODER) ?
+			   VB2_MMAP : (VB2_MMAP | VB2_DMABUF);
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->ops = inst->core->iris_vb2_ops;
 	dst_vq->mem_ops = &vb2_dma_contig_memops;
-	/* The Book S async worker copies from the firmware DMA pool with
-	 * the CPU. CAPTURE can use cached host pages shared with userspace.
-	 */
-	if (IS_REACHABLE(CONFIG_VIDEOBUF2_VMALLOC) &&
-	    inst->core->sc8180x_host_buffers && inst->core->sc8180x_reorder)
+	if (inst->core->sc8180x_host_buffers && inst->domain == ENCODER) {
+		/* Encoder CAPTURE submits vb2 IOVAs directly to Venus FILL_BUFFER
+		 * (zero kernel memcpy). Venus reads and writes compressed output
+		 * headers, so bidirectional IOMMU_READ|WRITE + optional non-coherent
+		 * cacheable mmap hints are enabled. */
+		dst_vq->bidirectional = 1;
+		dst_vq->allow_cache_hints = 1;
+	} else if (IS_REACHABLE(CONFIG_VIDEOBUF2_VMALLOC) &&
+		   inst->core->sc8180x_host_buffers && inst->core->sc8180x_reorder) {
+		/* The Book S decoder async worker copies from the firmware DMA pool
+		 * with the CPU. CAPTURE can use cached host pages shared with userspace. */
 		dst_vq->mem_ops = &vb2_vmalloc_memops;
+	}
 	dst_vq->drv_priv = inst;
 	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
 	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;

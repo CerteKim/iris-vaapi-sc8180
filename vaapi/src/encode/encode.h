@@ -16,6 +16,8 @@ struct vpu_coded_buf {
 	VACodedBufferSegment seg;
 	uint8_t *payload;
 	size_t cap;
+	struct vpu_encode_ctx *held_ctx;
+	int held_cap_idx;
 };
 
 /* Returns 1 if a Qualcomm Iris V4L2 M2M encoder (/dev/video*) is present. */
@@ -34,6 +36,7 @@ int vpu_encode_end(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id,
 		   struct vpu_coded_buf *coded);
 int vpu_encode_sync_surface(struct vpu_encode_ctx *ctx, VASurfaceID surface);
 int vpu_encode_sync_coded_buf(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id);
+void vpu_encode_release_coded_buf(struct vpu_coded_buf *coded);
 VABufferID vpu_encode_coded_buf_id(const struct vpu_encode_ctx *ctx);
 
 #endif

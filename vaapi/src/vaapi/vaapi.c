@@ -14,6 +14,7 @@
 const VAEntrypoint vpu_entrypoints[VPU_NUM_ENTRYPOINTS] = {
 	VAEntrypointVLD,
 	VAEntrypointEncSlice,
+	VAEntrypointVideoProc,
 };
 
 static int g_dbg = -1;
@@ -77,6 +78,8 @@ vpu_vaTerminate(VADriverContextP ctx)
 				vpu_decode_destroy(dd->engines[i].dec);
 			if (dd->engines[i].enc)
 				vpu_encode_destroy(dd->engines[i].enc);
+			if (dd->engines[i].vpp)
+				vpu_vpp_destroy(dd->engines[i].vpp);
 		}
 		dd->n_engines = 0;
 		for (i = 0; i < dd->n_retired_vp9; i++)
@@ -246,10 +249,16 @@ __vaDriverInit_1_0(VADriverContextP ctx, int major_version, int minor_version)
 	ctx->version_major = major_version;
 	ctx->version_minor = minor_version;
 	ctx->vtable = vt;
-	ctx->max_profiles = vpu_codec_profile_count();
+	if (ctx->vtable_vpp) {
+		ctx->vtable_vpp->version = VA_DRIVER_VTABLE_VPP_VERSION;
+		ctx->vtable_vpp->vaQueryVideoProcFilters = vpu_vaQueryVideoProcFilters;
+		ctx->vtable_vpp->vaQueryVideoProcFilterCaps = vpu_vaQueryVideoProcFilterCaps;
+		ctx->vtable_vpp->vaQueryVideoProcPipelineCaps = vpu_vaQueryVideoProcPipelineCaps;
+	}
+	ctx->max_profiles = vpu_codec_profile_count() + 1;
 	ctx->max_entrypoints = VPU_NUM_ENTRYPOINTS;
 	ctx->max_attributes = 16;
-	ctx->max_image_formats = 2;
+	ctx->max_image_formats = 6;
 	ctx->max_subpic_formats = 1;
 	ctx->max_display_attributes = 0;
 	ctx->str_vendor = "vpu-vaapi " VPU_VAAPI_VERSION;

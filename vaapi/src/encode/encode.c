@@ -28,9 +28,18 @@
 #ifndef DRM_FORMAT_MOD_LINEAR
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #endif
+#ifndef DRM_FORMAT_MOD_QCOM_COMPRESSED
+#define DRM_FORMAT_MOD_QCOM_COMPRESSED 0x0500000000000001ULL
+#endif
+#ifndef V4L2_PIX_FMT_QC08C
+#define V4L2_PIX_FMT_QC08C v4l2_fourcc('Q', '0', '8', 'C')
+#endif
+#ifndef V4L2_MEMORY_FLAG_NON_COHERENT
+#define V4L2_MEMORY_FLAG_NON_COHERENT (1 << 0)
+#endif
 
 #define VPU_ENC_OUT_BUFS 6
-#define VPU_ENC_CAP_BUFS 6
+#define VPU_ENC_CAP_BUFS 8
 #define VPU_ENC_MAX_INFLIGHT 6
 
 struct vpu_enc_mmap {
@@ -68,16 +77,22 @@ struct vpu_encode_ctx {
 
 	int started;
 	int use_dmabuf;
+	int use_ubwc;
 	int fatal_error;
 	unsigned int out_count;
 	unsigned int cap_count;
 	uint64_t frame_num;
 	uint64_t zero_copy_count;
 	uint64_t copy_count;
+	uint64_t cap_zc_count;
+	uint64_t cap_copy_count;
 
 	struct vpu_enc_mmap out_mmap[VPU_ENC_OUT_BUFS];
 	struct vpu_enc_mmap cap_mmap[VPU_ENC_CAP_BUFS];
 	int out_busy[VPU_ENC_OUT_BUFS];
+	int cap_held[VPU_ENC_CAP_BUFS];
+	struct vpu_coded_buf *cap_owner[VPU_ENC_CAP_BUFS];
+	unsigned int cap_held_count;
 	struct vpu_enc_job jobs[VPU_ENC_MAX_INFLIGHT];
 	unsigned int job_head;
 	unsigned int job_tail;
@@ -239,7 +254,7 @@ enc_stop_v4l2(struct vpu_encode_ctx *ctx)
 }
 
 static int
-enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf)
+enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf, int use_ubwc)
 {
 	char devpath[64];
 	struct v4l2_format fmt;
@@ -269,20 +284,24 @@ enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf)
 	if (xioctl(ctx->v4l2_fd, VIDIOC_S_FMT, &fmt) < 0)
 		goto fail;
 
-	/* 2. OUTPUT (NV12) */
+	/* 2. OUTPUT (NV12 linear or QC08C NV12_UBWC) */
 	memset(&fmt, 0, sizeof(fmt));
 	fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	fmt.fmt.pix_mp.width = ctx->width;
 	fmt.fmt.pix_mp.height = ctx->height;
-	fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	fmt.fmt.pix_mp.pixelformat = use_ubwc ? V4L2_PIX_FMT_QC08C : V4L2_PIX_FMT_NV12;
 	fmt.fmt.pix_mp.num_planes = 1;
 	if (xioctl(ctx->v4l2_fd, VIDIOC_S_FMT, &fmt) < 0)
 		goto fail;
 
+	ctx->use_ubwc = (fmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C);
 	ctx->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline ?
 		      fmt.fmt.pix_mp.plane_fmt[0].bytesperline : ALIGN(ctx->width, 128);
 	ctx->y_scanlines = ALIGN(ctx->height, 32);
-	ctx->yuv_size = ALIGN(ctx->stride * (ctx->y_scanlines + ctx->y_scanlines / 2u), 4096);
+	if (ctx->use_ubwc && fmt.fmt.pix_mp.plane_fmt[0].sizeimage)
+		ctx->yuv_size = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+	else
+		ctx->yuv_size = ALIGN(ctx->stride * (ctx->y_scanlines + ctx->y_scanlines / 2u), 4096);
 
 	/* 3. Framerate & Encoder Controls */
 	(void)set_fps_parm(ctx->v4l2_fd, ctx->fps);
@@ -355,11 +374,12 @@ enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf)
 		}
 	}
 
-	/* 5. REQBUFS CAPTURE (MMAP) + prime all capture buffers */
+	/* 5. REQBUFS CAPTURE (cacheable non-coherent MMAP) + prime all capture buffers */
 	memset(&req, 0, sizeof(req));
 	req.count = VPU_ENC_CAP_BUFS;
 	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	req.memory = V4L2_MEMORY_MMAP;
+	req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
 	if (xioctl(ctx->v4l2_fd, VIDIOC_REQBUFS, &req) < 0)
 		goto fail;
 	ctx->cap_count = req.count > VPU_ENC_CAP_BUFS ? VPU_ENC_CAP_BUFS : req.count;
@@ -396,10 +416,10 @@ enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf)
 
 	ctx->started = 1;
 	fprintf(stderr,
-		"[vpu-enc] started %s %ux%u@%u br=%u rc=%#x dmabuf_zc=%d\n",
+		"[vpu-enc] started %s %ux%u@%u br=%u rc=%#x dmabuf_zc=%d ubwc=%d\n",
 		ctx->v4l2_codec == V4L2_PIX_FMT_HEVC ? "hevc" : "h264",
 		ctx->width, ctx->height, ctx->fps, ctx->bitrate, ctx->rc_mode,
-		ctx->use_dmabuf);
+		ctx->use_dmabuf, ctx->use_ubwc);
 	return 0;
 
 fail:
@@ -519,38 +539,66 @@ enc_drain(struct vpu_encode_ctx *ctx, int blocking)
 				}
 			}
 
+			int handed_off = 0;
+
 			if (target && target->coded) {
 				struct vpu_coded_buf *coded = target->coded;
 				size_t len = cap_pl.bytesused;
 
-				if (len > coded->cap) {
-					uint8_t *nbuf = realloc(coded->payload, len);
+				if (coded->held_ctx)
+					vpu_encode_release_coded_buf(coded);
 
-					if (!nbuf) {
-						(void)xioctl(ctx->v4l2_fd, VIDIOC_QBUF, &cap_b);
-						ctx->fatal_error = -ENOMEM;
-						return ctx->fatal_error;
+				if (ctx->cap_count - ctx->cap_held_count > 2 &&
+				    cap_b.index < VPU_ENC_CAP_BUFS &&
+				    ctx->cap_mmap[cap_b.index].ptr) {
+					/* Zero-copy handoff: point VACodedBufferSegment directly
+					 * at the cached V4L2 CAPTURE mmap until vaUnmapBuffer. */
+					coded->seg.buf = (uint8_t *)ctx->cap_mmap[cap_b.index].ptr +
+							 cap_pl.data_offset;
+					coded->seg.size = (unsigned int)len;
+					coded->seg.bit_offset = 0;
+					coded->seg.status = 0;
+					coded->seg.next = NULL;
+					coded->held_ctx = ctx;
+					coded->held_cap_idx = (int)cap_b.index;
+					ctx->cap_held[cap_b.index] = 1;
+					ctx->cap_owner[cap_b.index] = coded;
+					ctx->cap_held_count++;
+					ctx->cap_zc_count++;
+					handed_off = 1;
+				} else {
+					if (len > coded->cap) {
+						uint8_t *nbuf = realloc(coded->payload, len);
+
+						if (!nbuf) {
+							(void)xioctl(ctx->v4l2_fd, VIDIOC_QBUF, &cap_b);
+							ctx->fatal_error = -ENOMEM;
+							return ctx->fatal_error;
+						}
+						coded->payload = nbuf;
+						coded->cap = len;
 					}
-					coded->payload = nbuf;
-					coded->cap = len;
-					coded->seg.buf = nbuf;
+					if (len)
+						memcpy(coded->payload,
+						       (const uint8_t *)ctx->cap_mmap[cap_b.index].ptr +
+						       cap_pl.data_offset, len);
+					coded->seg.buf = coded->payload;
+					coded->seg.size = (unsigned int)len;
+					coded->seg.bit_offset = 0;
+					coded->seg.status = 0;
+					coded->seg.next = NULL;
+					ctx->cap_copy_count++;
 				}
-				if (len)
-					memcpy(coded->payload,
-					       (const uint8_t *)ctx->cap_mmap[cap_b.index].ptr +
-					       cap_pl.data_offset, len);
-				coded->seg.size = (unsigned int)len;
-				coded->seg.bit_offset = 0;
-				coded->seg.status = 0;
-				coded->seg.next = NULL;
 				target->cap_done = 1;
 			}
 
-			cap_pl.bytesused = 0;
-			cap_pl.data_offset = 0;
-			if (xioctl(ctx->v4l2_fd, VIDIOC_QBUF, &cap_b) < 0) {
-				ctx->fatal_error = -errno;
-				return ctx->fatal_error;
+			if (!handed_off) {
+				cap_pl.bytesused = 0;
+				cap_pl.data_offset = 0;
+				if (xioctl(ctx->v4l2_fd, VIDIOC_QBUF, &cap_b) < 0) {
+					ctx->fatal_error = -errno;
+					return ctx->fatal_error;
+				}
 			}
 			did = 1;
 			progressed = 1;
@@ -650,17 +698,86 @@ vpu_encode_sync_coded_buf(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id)
 }
 
 void
+vpu_encode_release_coded_buf(struct vpu_coded_buf *coded)
+{
+	struct vpu_encode_ctx *ctx;
+	struct v4l2_buffer cap_b;
+	struct v4l2_plane cap_pl;
+	int idx;
+
+	if (!coded || !coded->held_ctx || coded->held_cap_idx < 0)
+		return;
+	ctx = coded->held_ctx;
+	idx = coded->held_cap_idx;
+	coded->held_ctx = NULL;
+	coded->held_cap_idx = -1;
+	coded->seg.buf = coded->payload;
+
+	if (idx < VPU_ENC_CAP_BUFS && ctx->cap_held[idx]) {
+		ctx->cap_held[idx] = 0;
+		ctx->cap_owner[idx] = NULL;
+		if (ctx->cap_held_count > 0)
+			ctx->cap_held_count--;
+		if (ctx->started && ctx->v4l2_fd >= 0 && !ctx->fatal_error) {
+			memset(&cap_b, 0, sizeof(cap_b));
+			memset(&cap_pl, 0, sizeof(cap_pl));
+			cap_b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+			cap_b.memory = V4L2_MEMORY_MMAP;
+			cap_b.index = (unsigned int)idx;
+			cap_b.length = 1;
+			cap_b.m.planes = &cap_pl;
+			if (xioctl(ctx->v4l2_fd, VIDIOC_QBUF, &cap_b) < 0)
+				ctx->fatal_error = -errno;
+		}
+	}
+}
+
+void
 vpu_encode_destroy(struct vpu_encode_ctx *ctx)
 {
+	unsigned int i;
+
 	if (!ctx)
 		return;
 	while (ctx->started && ctx->inflight_count > 0 && !ctx->fatal_error)
 		(void)enc_drain(ctx, 1);
+	/* Detach any coded buffers still pointing at cap_mmap before munmap. */
+	for (i = 0; i < VPU_ENC_CAP_BUFS; i++) {
+		struct vpu_coded_buf *coded = ctx->cap_owner[i];
+
+		if (!coded)
+			continue;
+		if (coded->seg.size && coded->seg.buf && coded->seg.buf != coded->payload) {
+			if (coded->seg.size > coded->cap) {
+				uint8_t *nbuf = realloc(coded->payload, coded->seg.size);
+
+				if (nbuf) {
+					coded->payload = nbuf;
+					coded->cap = coded->seg.size;
+				}
+			}
+			if (coded->payload && coded->cap >= coded->seg.size) {
+				memcpy(coded->payload, coded->seg.buf, coded->seg.size);
+				coded->seg.buf = coded->payload;
+			} else {
+				coded->seg.buf = NULL;
+				coded->seg.size = 0;
+			}
+		}
+		coded->held_ctx = NULL;
+		coded->held_cap_idx = -1;
+		ctx->cap_owner[i] = NULL;
+		ctx->cap_held[i] = 0;
+	}
+	ctx->cap_held_count = 0;
 	if (ctx->frame_num)
-		fprintf(stderr, "[vpu-enc] closed frames=%llu (zc=%llu cp=%llu)\n",
+		fprintf(stderr,
+			"[vpu-enc] closed frames=%llu (in_zc=%llu in_cp=%llu cap_zc=%llu cap_cp=%llu)\n",
 			(unsigned long long)ctx->frame_num,
 			(unsigned long long)ctx->zero_copy_count,
-			(unsigned long long)ctx->copy_count);
+			(unsigned long long)ctx->copy_count,
+			(unsigned long long)ctx->cap_zc_count,
+			(unsigned long long)ctx->cap_copy_count);
 	enc_stop_v4l2(ctx);
 	free(ctx);
 }
@@ -863,22 +980,28 @@ vpu_encode_end(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id,
 	struct v4l2_buffer out_b;
 	struct v4l2_plane out_pl;
 	struct vpu_enc_job *job;
-	int direct_zc, ret;
+	int direct_zc, is_ubwc, ret;
 	unsigned int idx;
 
 	if (!ctx || !coded)
 		return -EINVAL;
 	if (ctx->fatal_error)
 		return ctx->fatal_error;
+	if (coded->held_ctx)
+		vpu_encode_release_coded_buf(coded);
 	if (vpu_surfaces_get_encode_info(ctx->surfs, ctx->src_surface, &sinfo) < 0)
 		return -EINVAL;
 
-	direct_zc = sinfo.is_dmabuf && sinfo.fd >= 0 &&
-		    sinfo.modifier == DRM_FORMAT_MOD_LINEAR &&
-		    sinfo.pitch[0] == ctx->stride &&
-		    sinfo.offset[0] == 0 &&
-		    sinfo.offset[1] == ctx->stride * ctx->y_scanlines &&
-		    sinfo.size >= ctx->yuv_size;
+	is_ubwc = sinfo.is_dmabuf && sinfo.fd >= 0 &&
+		  sinfo.modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
+		  sinfo.size > 0;
+	direct_zc = is_ubwc ||
+		    (sinfo.is_dmabuf && sinfo.fd >= 0 &&
+		     sinfo.modifier == DRM_FORMAT_MOD_LINEAR &&
+		     sinfo.pitch[0] == ctx->stride &&
+		     sinfo.offset[0] == 0 &&
+		     sinfo.offset[1] == ctx->stride * ctx->y_scanlines &&
+		     sinfo.size >= ctx->yuv_size);
 
 	if (!ctx->started) {
 		/* VA-API contexts often pass macroblock-aligned coded dimensions
@@ -894,17 +1017,18 @@ vpu_encode_end(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id,
 			ctx->yuv_size = ALIGN(ctx->stride *
 					      (ctx->y_scanlines + ctx->y_scanlines / 2u), 4096);
 		}
-		direct_zc = sinfo.is_dmabuf && sinfo.fd >= 0 &&
-			    sinfo.modifier == DRM_FORMAT_MOD_LINEAR &&
-			    sinfo.pitch[0] == ctx->stride &&
-			    sinfo.offset[0] == 0 &&
-			    sinfo.offset[1] == ctx->stride * ctx->y_scanlines &&
-			    sinfo.size >= ctx->yuv_size;
-		ret = enc_start_v4l2(ctx, direct_zc);
-		if (ret && direct_zc) {
+		direct_zc = is_ubwc ||
+			    (sinfo.is_dmabuf && sinfo.fd >= 0 &&
+			     sinfo.modifier == DRM_FORMAT_MOD_LINEAR &&
+			     sinfo.pitch[0] == ctx->stride &&
+			     sinfo.offset[0] == 0 &&
+			     sinfo.offset[1] == ctx->stride * ctx->y_scanlines &&
+			     sinfo.size >= ctx->yuv_size);
+		ret = enc_start_v4l2(ctx, direct_zc, is_ubwc);
+		if (ret && direct_zc && !is_ubwc) {
 			/* Fallback to MMAP if DMABUF mode was rejected. */
 			direct_zc = 0;
-			ret = enc_start_v4l2(ctx, 0);
+			ret = enc_start_v4l2(ctx, 0, 0);
 		}
 		if (ret)
 			return ret;
@@ -953,7 +1077,9 @@ vpu_encode_end(struct vpu_encode_ctx *ctx, VABufferID coded_buf_id,
 		out_b.memory = V4L2_MEMORY_DMABUF;
 		out_pl.m.fd = sinfo.fd;
 		out_pl.length = sinfo.size;
-		out_pl.bytesused = ctx->yuv_size;
+		out_pl.bytesused = ctx->use_ubwc ?
+				   (sinfo.size >= ctx->yuv_size ? ctx->yuv_size : sinfo.size) :
+				   ctx->yuv_size;
 		ctx->zero_copy_count++;
 	} else if (!ctx->use_dmabuf) {
 		out_b.memory = V4L2_MEMORY_MMAP;

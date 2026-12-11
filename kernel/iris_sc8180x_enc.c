@@ -116,38 +116,6 @@ bool iris_sc_enc_allow_cmd(const u32 *words, u32 pkt_size)
 	}
 }
 
-static void sc_enc_finish_capture(struct iris_inst *inst, struct vb2_v4l2_buffer *dst,
-				  const struct sc_enc_output_info *info, int ret)
-{
-	struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
-
-	vb2_set_plane_payload(&dst->vb2_buf, 0, ret ? 0 : info->filled_len);
-	if (!ret) {
-		dst->vb2_buf.timestamp = info->filled_len ? info->timestamp : 0;
-		dst->field = V4L2_FIELD_NONE;
-		dst->sequence = inst->sequence_cap++;
-		dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
-				V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST);
-		if (info->filled_len) {
-			if ((info->flags & HFI_BUFFERFLAG_SYNCFRAME) ||
-			    info->picture_type == HFI_GEN1_PICTURE_I ||
-			    info->picture_type == HFI_GEN1_PICTURE_IDR)
-				dst->flags |= V4L2_BUF_FLAG_KEYFRAME;
-			else if (info->picture_type == HFI_GEN1_PICTURE_B)
-				dst->flags |= V4L2_BUF_FLAG_BFRAME;
-			else
-				dst->flags |= V4L2_BUF_FLAG_PFRAME;
-		}
-		if (info->eos) {
-			dst->flags |= V4L2_BUF_FLAG_LAST;
-			inst->sc_drain_finished = true;
-			v4l2_event_queue_fh(&inst->fh, &eos);
-			v4l2_m2m_mark_stopped(inst->m2m_ctx);
-		}
-	}
-	v4l2_m2m_buf_done(dst, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
-}
-
 static void sc_enc_worker(struct work_struct *work)
 {
 	struct iris_inst *inst = container_of(to_delayed_work(work), struct iris_inst, sc_enc_work);
@@ -177,7 +145,7 @@ static void sc_enc_worker(struct work_struct *work)
 			break;
 		}
 
-		if (p.ready_outputs &&
+		if (p.free_out_slots &&
 		    vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)))
 			dst = v4l2_m2m_dst_buf_remove(inst->m2m_ctx);
 
@@ -197,25 +165,20 @@ static void sc_enc_worker(struct work_struct *work)
 		mutex_unlock(&inst->lock);
 
 		if (dst) {
-			struct sc_enc_output_info info = {};
-			void *vaddr = (dst->vb2_buf.num_planes == 1 &&
-				       !dst->vb2_buf.planes[0].data_offset) ?
-				      vb2_plane_vaddr(&dst->vb2_buf, 0) : NULL;
+			dma_addr_t dst_iova = (dst->vb2_buf.num_planes == 1 &&
+					       !dst->vb2_buf.planes[0].data_offset) ?
+					      vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0) : 0;
 			u32 dsize = vb2_plane_size(&dst->vb2_buf, 0);
 
-			ret = iris_sc_enc_pop_output(inst, vaddr, dsize, &info);
+			ret = iris_sc_enc_submit_capture(inst, dst, dst_iova, dsize);
 			if (ret == -EAGAIN) {
 				v4l2_m2m_buf_queue(inst->m2m_ctx, dst);
 				ret = 0;
-				continue;
+				return;
 			}
-			sc_enc_finish_capture(inst, dst, &info, ret);
-			if (ret)
+			if (ret) {
+				v4l2_m2m_buf_done(dst, VB2_BUF_STATE_ERROR);
 				break;
-			if (!info.eos) {
-				ret = iris_sc_enc_requeue_output(inst, info.slot);
-				if (ret)
-					break;
 			}
 			did_work = true;
 		} else if (src) {
@@ -277,7 +240,7 @@ static void sc_enc_worker(struct work_struct *work)
 			iris_sc_enc_progress(inst, &p);
 			if (!inst->sc_enc_canceled) {
 				bool wake_now = p.error ||
-					(p.ready_outputs &&
+					(p.free_out_slots &&
 					 vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx)) &&
 					 v4l2_m2m_num_dst_bufs_ready(inst->m2m_ctx)) ||
 					time_after_eq(jiffies, inst->sc_async_eos_deadline);
@@ -350,7 +313,9 @@ int iris_sc_enc_queue_setup(struct iris_inst *inst, struct vb2_queue *q,
 
 	if (inst->domain != ENCODER || !size || size > SC_ENC_MAX_BUF_BYTES)
 		return -EINVAL;
-	if (V4L2_TYPE_IS_OUTPUT(q->type) && f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12)
+	if (V4L2_TYPE_IS_OUTPUT(q->type) &&
+	    f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 &&
+	    f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_QC08C)
 		return -EINVAL;
 	if (V4L2_TYPE_IS_CAPTURE(q->type) &&
 	    f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_H264 &&
@@ -380,6 +345,8 @@ void iris_sc_enc_stop_streaming(struct iris_inst *inst, struct vb2_queue *q)
 	mutex_lock(&inst->lock);
 	if (V4L2_TYPE_IS_OUTPUT(q->type))
 		iris_sc_enc_drain_in_vbs(inst);
+	else
+		iris_sc_enc_drain_out_vbs(inst);
 	iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 	if (!vb2_is_streaming(other_vq) && inst->hfi_session_opened) {
 		iris_hfi_session_close(inst);

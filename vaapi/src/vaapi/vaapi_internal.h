@@ -16,10 +16,12 @@
 
 #include <va/va.h>
 #include <va/va_backend.h>
+#include <va/va_backend_vpp.h>
 #include <va/va_drmcommon.h>
 
 #include "decode/decode.h"
 #include "encode/encode.h"
+#include "vpp/vpp.h"
 #include "platform/platform.h"
 #include "codec/codec.h"
 
@@ -52,13 +54,13 @@
 #define DRM_FORMAT_GR1616	0x32335247	/* 'GR32' */
 #endif
 
-#define VPU_VAAPI_VERSION	"0.4.0"
+#define VPU_VAAPI_VERSION	"0.5.0"
 #define VPU_PUBLIC	__attribute__((visibility("default")))
 
 /* vtable needs a little state to hand out ids */
 #define VPU_MAX_ENGINES	16
 #define VPU_MAX_CONFIGS	32
-#define VPU_NUM_ENTRYPOINTS	2
+#define VPU_NUM_ENTRYPOINTS	3
 
 /* Per-surface tracing is chatty and the GPU process inherits this stderr;
  * opt in with VPU_VAAPI_DEBUG=1. */
@@ -77,6 +79,7 @@ struct vpu_engine {
 	VAContextID ctx_id;
 	struct vpu_decode_ctx *dec;
 	struct vpu_encode_ctx *enc;
+	struct vpu_vpp_ctx *vpp;
 	VASurfaceID target;
 };
 
@@ -221,5 +224,15 @@ VAStatus vpu_vaPutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID ima
 			int src_x, int src_y, unsigned int src_width,
 			unsigned int src_height, int dest_x, int dest_y,
 			unsigned int dest_width, unsigned int dest_height);
+VAStatus vpu_vaQueryVideoProcFilters(VADriverContextP ctx, VAContextID context,
+				     VAProcFilterType *filters,
+				     unsigned int *num_filters);
+VAStatus vpu_vaQueryVideoProcFilterCaps(VADriverContextP ctx, VAContextID context,
+					VAProcFilterType type, void *filter_caps,
+					unsigned int *num_filter_caps);
+VAStatus vpu_vaQueryVideoProcPipelineCaps(VADriverContextP ctx, VAContextID context,
+					  VABufferID *filters,
+					  unsigned int num_filters,
+					  VAProcPipelineCaps *pipeline_caps);
 
 #endif

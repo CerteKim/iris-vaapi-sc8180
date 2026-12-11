@@ -23,8 +23,12 @@ vpu_vaCreateSurfaces(VADriverContextP ctx, int width, int height, int format,
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	if ((format & VA_RT_FORMAT_YUV420_10) && !dd->p010_supported)
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
-	fourcc = (format & VA_RT_FORMAT_YUV420_10) ? VA_FOURCC_P010 :
-		VA_FOURCC_NV12;
+	if (format & VA_RT_FORMAT_RGB32)
+		fourcc = VA_FOURCC_BGRA;
+	else if (format & VA_RT_FORMAT_YUV420_10)
+		fourcc = VA_FOURCC_P010;
+	else
+		fourcc = VA_FOURCC_NV12;
 
 	while (i < num_surfaces && dd->direct_spare_count &&
 	       dd->direct_spare_width == (unsigned int)width &&
@@ -130,15 +134,17 @@ vpu_vaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
 	struct vpu_surfaces *t;
 	unsigned int i;
 	int mem_type = VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+	unsigned int req_fourcc = 0;
 	const VADRMPRIMESurfaceDescriptor *prime2 = NULL;
 
 	for (i = 0; i < num_attribs; i++) {
 		if (attrib_list[i].type == VASurfaceAttribPixelFormat &&
-		    attrib_list[i].value.type == VAGenericValueTypeInteger &&
-		    attrib_list[i].value.value.i == VA_FOURCC_P010)
-			format = VA_RT_FORMAT_YUV420_10;
-		else if (attrib_list[i].type == VASurfaceAttribMemoryType &&
-			 attrib_list[i].value.type == VAGenericValueTypeInteger)
+		    attrib_list[i].value.type == VAGenericValueTypeInteger) {
+			req_fourcc = (unsigned int)attrib_list[i].value.value.i;
+			if (req_fourcc == VA_FOURCC_P010)
+				format = VA_RT_FORMAT_YUV420_10;
+		} else if (attrib_list[i].type == VASurfaceAttribMemoryType &&
+			   attrib_list[i].value.type == VAGenericValueTypeInteger)
 			mem_type = attrib_list[i].value.value.i;
 		else if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor &&
 			 attrib_list[i].value.type == VAGenericValueTypePointer)
@@ -163,7 +169,9 @@ vpu_vaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
 			return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
 		fourcc = prime2->fourcc ? prime2->fourcc :
-			 ((format & VA_RT_FORMAT_YUV420_10) ? VA_FOURCC_P010 : VA_FOURCC_NV12);
+			 (req_fourcc ? req_fourcc :
+			  ((format & VA_RT_FORMAT_RGB32) ? VA_FOURCC_BGRA :
+			   ((format & VA_RT_FORMAT_YUV420_10) ? VA_FOURCC_P010 : VA_FOURCC_NV12)));
 		if (prime2->num_layers == 1) {
 			obj_idx = prime2->layers[0].object_index[0];
 			pitch0 = prime2->layers[0].pitch[0];
@@ -200,6 +208,23 @@ vpu_vaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
 		DBG("[surf] imported DRM_PRIME_2 surf=%u fd=%d %ux%u pitch=%u/%u off=%u/%u mod=%#llx\n",
 		    surfaces[0], fd, width, height, pitch0, pitch1, offset0, offset1,
 		    (unsigned long long)mod);
+		return VA_STATUS_SUCCESS;
+	}
+
+	if (req_fourcc && (format & VA_RT_FORMAT_RGB32)) {
+		dd = vpu_drv_data(ctx);
+		if (!dd)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		t = vpu_ensure_surfs(dd);
+		if (!t)
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		for (i = 0; i < num_surfaces; i++) {
+			VASurfaceID id = ++dd->surface_id;
+
+			if (vpu_surfaces_alloc(t, id, width, height, req_fourcc))
+				return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+			surfaces[i] = id;
+		}
 		return VA_STATUS_SUCCESS;
 	}
 
@@ -248,6 +273,58 @@ vpu_vaQuerySurfaceAttributes(VADriverContextP dpy, VAConfigID config,
 	cfg = vpu_find_config(dd, config);
 	if (!cfg)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
+	if (cfg->entrypoint == VAEntrypointVideoProc) {
+		static const VASurfaceAttrib vpp_attrs[] = {
+			{ .type = VASurfaceAttribPixelFormat,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+			  .value.type = VAGenericValueTypeInteger,
+			  .value.value.i = VA_FOURCC_NV12 },
+			{ .type = VASurfaceAttribPixelFormat,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+			  .value.type = VAGenericValueTypeInteger,
+			  .value.value.i = VA_FOURCC_BGRA },
+			{ .type = VASurfaceAttribPixelFormat,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+			  .value.type = VAGenericValueTypeInteger,
+			  .value.value.i = VA_FOURCC_BGRX },
+			{ .type = VASurfaceAttribPixelFormat,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+			  .value.type = VAGenericValueTypeInteger,
+			  .value.value.i = VA_FOURCC_RGBA },
+			{ .type = VASurfaceAttribPixelFormat,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+			  .value.type = VAGenericValueTypeInteger,
+			  .value.value.i = VA_FOURCC_RGBX },
+			{ .type = VASurfaceAttribMinWidth,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE,
+			  .value.type = VAGenericValueTypeInteger, .value.value.i = 16 },
+			{ .type = VASurfaceAttribMaxWidth,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE,
+			  .value.type = VAGenericValueTypeInteger, .value.value.i = 4096 },
+			{ .type = VASurfaceAttribMinHeight,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE,
+			  .value.type = VAGenericValueTypeInteger, .value.value.i = 16 },
+			{ .type = VASurfaceAttribMaxHeight,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE,
+			  .value.type = VAGenericValueTypeInteger, .value.value.i = 4096 },
+			{ .type = VASurfaceAttribMemoryType,
+			  .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+			  .value.type = VAGenericValueTypeInteger,
+			  .value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA |
+					   VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 },
+		};
+		unsigned int vwant = ARRAY_SIZE(vpp_attrs);
+
+		if (attrib_list) {
+			if (*num_attribs < vwant) {
+				*num_attribs = vwant;
+				return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+			}
+			memcpy(attrib_list, vpp_attrs, sizeof(vpp_attrs));
+		}
+		*num_attribs = vwant;
+		return VA_STATUS_SUCCESS;
+	}
 	vpu_profile_max_dimensions(cfg->profile, &max_width, &max_height);
 	attrs[PIXEL_FORMAT].value.value.i = vpu_profile_fourcc(cfg->profile);
 	attrs[MAX_WIDTH].value.value.i = max_width;
@@ -306,7 +383,20 @@ vpu_vaExportSurfaceHandle(VADriverContextP ctx, VASurfaceID surface_id,
 	d->objects[0].fd = fd;
 	d->objects[0].size = size;
 	d->objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
-	if (layer_flags == VA_EXPORT_SURFACE_COMPOSED_LAYERS) {
+	if (fourcc == VA_FOURCC_BGRA || fourcc == VA_FOURCC_BGRX ||
+	    fourcc == VA_FOURCC_RGBA || fourcc == VA_FOURCC_RGBX) {
+		uint32_t drm_fmt = fourcc == VA_FOURCC_BGRA ? 0x34325241u : /* AR24 */
+				   fourcc == VA_FOURCC_BGRX ? 0x34325258u : /* XR24 */
+				   fourcc == VA_FOURCC_RGBA ? 0x34324241u : /* AB24 */
+				   0x34324258u; /* XB24 */
+
+		d->num_layers = 1;
+		d->layers[0].drm_format = drm_fmt;
+		d->layers[0].num_planes = 1;
+		d->layers[0].object_index[0] = 0;
+		d->layers[0].offset[0] = 0;
+		d->layers[0].pitch[0] = pitch;
+	} else if (layer_flags == VA_EXPORT_SURFACE_COMPOSED_LAYERS) {
 		d->num_layers = 1;
 		d->layers[0].drm_format = fourcc == VA_FOURCC_P010 ?
 			DRM_FORMAT_P010 : DRM_FORMAT_NV12;

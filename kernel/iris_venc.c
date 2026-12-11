@@ -122,15 +122,30 @@ find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
 	return &fmt[index];
 }
 
+static u32 iris_venc_qc08c_size(u32 w, u32 h)
+{
+	u32 y_meta_stride = ALIGN(DIV_ROUND_UP(w, 32u), 64u);
+	u32 y_meta = ALIGN(y_meta_stride * ALIGN(DIV_ROUND_UP(h, 8u), 16u), 4096u);
+	u32 y_plane = ALIGN(ALIGN(w, 128u) * ALIGN(h, 32u), 4096u);
+	u32 uv_meta_stride = ALIGN(DIV_ROUND_UP(w / 2u, 16u), 64u);
+	u32 uv_meta = ALIGN(uv_meta_stride * ALIGN(DIV_ROUND_UP(h / 2u, 8u), 16u), 4096u);
+	u32 uv_plane = ALIGN(ALIGN(w, 128u) * ALIGN(h / 2u, 32u), 4096u);
+
+	return ALIGN(y_meta + y_plane + uv_meta + uv_plane, 4096u);
+}
+
 int iris_venc_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f)
 {
 	const struct iris_fmt *fmt;
 
 	switch (f->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
-		if (f->index)
+		if (f->index == 0)
+			f->pixelformat = V4L2_PIX_FMT_NV12;
+		else if (f->index == 1 && inst->core->sc8180x_host_buffers)
+			f->pixelformat = V4L2_PIX_FMT_QC08C;
+		else
 			return -EINVAL;
-		f->pixelformat = V4L2_PIX_FMT_NV12;
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		fmt = find_format_by_index(inst, f->index, f->type);
@@ -158,7 +173,9 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	fmt = find_format(inst, pixmp->pixelformat, f->type);
 	switch (f->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
-		if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12) {
+		if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 &&
+		    !(inst->core->sc8180x_host_buffers &&
+		      f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C)) {
 			f_inst = inst->fmt_src;
 			f->fmt.pix_mp.width = f_inst->fmt.pix_mp.width;
 			f->fmt.pix_mp.height = f_inst->fmt.pix_mp.height;
@@ -169,9 +186,13 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		pixmp->height = clamp_t(u32, ALIGN(pixmp->height, 2),
 					caps->min_frame_height, caps->max_frame_height);
 		pixmp->plane_fmt[0].bytesperline = ALIGN(pixmp->width, 128);
-		pixmp->plane_fmt[0].sizeimage = ALIGN(
-			ALIGN(pixmp->width, 128) * ALIGN(pixmp->height, 32) +
-			ALIGN(pixmp->width, 128) * ALIGN((pixmp->height + 1) >> 1, 16), 4096);
+		if (pixmp->pixelformat == V4L2_PIX_FMT_QC08C)
+			pixmp->plane_fmt[0].sizeimage =
+				iris_venc_qc08c_size(pixmp->width, pixmp->height);
+		else
+			pixmp->plane_fmt[0].sizeimage = ALIGN(
+				ALIGN(pixmp->width, 128) * ALIGN(pixmp->height, 32) +
+				ALIGN(pixmp->width, 128) * ALIGN((pixmp->height + 1) >> 1, 16), 4096);
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		if (!fmt) {
@@ -244,7 +265,9 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 
 	iris_venc_try_fmt(inst, f);
 
-	if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12)
+	if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 &&
+	    !(inst->core->sc8180x_host_buffers &&
+	      f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C))
 		return -EINVAL;
 
 	fmt = inst->fmt_src;
@@ -255,7 +278,10 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 	fmt->fmt.pix_mp.num_planes = 1;
 	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
 	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(f->fmt.pix_mp.width, 128);
-	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
+	fmt->fmt.pix_mp.plane_fmt[0].sizeimage =
+		f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C ?
+		iris_venc_qc08c_size(f->fmt.pix_mp.width, f->fmt.pix_mp.height) :
+		iris_get_buffer_size(inst, BUF_INPUT);
 
 	fmt->fmt.pix_mp.colorspace = f->fmt.pix_mp.colorspace;
 	fmt->fmt.pix_mp.xfer_func = f->fmt.pix_mp.xfer_func;

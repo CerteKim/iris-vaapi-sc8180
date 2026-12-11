@@ -15,6 +15,7 @@ vpu_free_buffers(struct vpu_drv_data *dd)
 		if (dd->buf_types[i] == VAEncCodedBufferType && dd->buf_data[i]) {
 			struct vpu_coded_buf *cb = dd->buf_data[i];
 
+			vpu_encode_release_coded_buf(cb);
 			free(cb->payload);
 		}
 		free(dd->buf_data[i]);
@@ -53,17 +54,13 @@ vpu_vaCreateBuffer(VADriverContextP ctx, VAContextID context_id,
 	dd->buf_sizes[dd->n_bufs] = size * dd->buf_num_elements[dd->n_bufs];
 	if (type == VAEncCodedBufferType) {
 		struct vpu_coded_buf *cb = calloc(1, sizeof(*cb));
-		size_t cap = dd->buf_sizes[dd->n_bufs] ? dd->buf_sizes[dd->n_bufs] : (1024u * 1024u);
 
 		if (!cb)
 			return VA_STATUS_ERROR_ALLOCATION_FAILED;
-		cb->payload = malloc(cap);
-		if (!cb->payload) {
-			free(cb);
-			return VA_STATUS_ERROR_ALLOCATION_FAILED;
-		}
-		cb->cap = cap;
-		cb->seg.buf = cb->payload;
+		/* Payload allocated lazily only on fallback; normal path points
+		 * seg.buf directly at cached V4L2 CAPTURE mmap (zero-copy). */
+		cb->held_cap_idx = -1;
+		cb->seg.buf = NULL;
 		cb->seg.size = 0;
 		cb->seg.bit_offset = 0;
 		cb->seg.status = 0;
@@ -134,6 +131,12 @@ vpu_vaMapBuffer(VADriverContextP ctx, VABufferID buf_id, void **pbuf)
 VAStatus
 vpu_vaUnmapBuffer(VADriverContextP ctx, VABufferID buf_id)
 {
+	/* Keep zero-copy CAPTURE slot pinned on VAEncCodedBufferType across
+	 * multiple vaMapBuffer/vaUnmapBuffer pairs (e.g. FFmpeg queries size in
+	 * one map and reads data in a second map). Released on vaDestroyBuffer
+	 * or buffer reuse in vpu_encode_end(). */
+	(void)ctx;
+	(void)buf_id;
 	return VA_STATUS_SUCCESS;
 }
 
@@ -155,6 +158,7 @@ vpu_vaDestroyBuffer(VADriverContextP ctx, VABufferID buf_id)
 		for (e = 0; e < dd->n_engines; e++)
 			if (dd->engines[e].enc)
 				(void)vpu_encode_sync_coded_buf(dd->engines[e].enc, buf_id);
+		vpu_encode_release_coded_buf(cb);
 		free(cb->payload);
 	}
 	free(dd->buf_data[i]);
