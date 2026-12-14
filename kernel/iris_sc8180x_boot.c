@@ -22,6 +22,7 @@
 #include <media/v4l2-event.h>
 #include <linux/vmalloc.h>
 #include <linux/highmem.h>
+#include <asm/virt.h>
 #include <linux/interrupt.h>
 #include <crypto/sha2.h>
 #include <linux/clk.h>
@@ -308,6 +309,9 @@ struct sc8180x_boot {
 	struct device *sec_np_dev;
 	struct iommu_domain *sec_np_domain;
 	bool sec_np_tried;
+	struct device *fw_dev;
+	struct iommu_domain *fw_domain;
+	bool fw_mapped;
 	bool uhd_bw_active;
 	u32 cur_bw_avg, cur_bw_peak;
 	unsigned long max_rate, cur_rate;
@@ -981,12 +985,96 @@ static int sc_power(struct sc8180x_boot *b)
 				     SC_CLOCK_READBACK_TOLERANCE_HZ, boot_rate);
 	return 0;
 }
+static int sc_firmware_no_tz(struct sc8180x_boot *b, const struct firmware *fw)
+{
+	struct device *dev = b->core.dev;
+	void __iomem *wrapper = b->core.reg_base + 0xe0000;
+	const phys_addr_t fw_phys = 0x8bd80000;
+	const size_t fw_size = 0x500000;
+	void *mem;
+	int ret;
+
+	if (!b->fw_domain) {
+		struct device_node *np;
+		struct platform_device *pdev;
+		struct iommu_domain *dom;
+
+		np = of_find_compatible_node(NULL, NULL, "certe,sc8180x-venus-firmware");
+		if (!np) {
+			dev_err(dev, "SC8180X EL2 no-TZ: missing certe,sc8180x-venus-firmware DT node\n");
+			return -ENODEV;
+		}
+		pdev = of_find_device_by_node(np);
+		of_node_put(np);
+		if (!pdev) {
+			dev_err(dev, "SC8180X EL2 no-TZ: venus-firmware platform device not found\n");
+			return -ENODEV;
+		}
+		dom = iommu_paging_domain_alloc(&pdev->dev);
+		if (IS_ERR(dom)) {
+			put_device(&pdev->dev);
+			return PTR_ERR(dom);
+		}
+		ret = iommu_attach_device(dom, &pdev->dev);
+		if (ret) {
+			iommu_domain_free(dom);
+			put_device(&pdev->dev);
+			return ret;
+		}
+		b->fw_dev = &pdev->dev;
+		b->fw_domain = dom;
+	}
+
+	/* Hold ARM9 in reset while reloading firmware */
+	writel(BIT(4), wrapper + 0x3000);
+	wmb();
+
+	mem = memremap(fw_phys, fw_size, MEMREMAP_WC);
+	if (!mem)
+		return -ENOMEM;
+	ret = qcom_mdt_load_no_init(dev, fw, FW_NAME, mem, fw_phys, fw_size, NULL);
+	wmb();
+	memunmap(mem);
+	if (ret)
+		return ret;
+
+	if (!b->fw_mapped) {
+		ret = iommu_map(b->fw_domain, 0, fw_phys, fw_size,
+				IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
+		if (ret) {
+			dev_err(dev, "SC8180X EL2 no-TZ: iommu_map firmware failed: %d\n", ret);
+			return ret;
+		}
+		b->fw_mapped = true;
+	}
+
+	writel(0, wrapper + 0x1028);       /* WRAPPER_FW_START_ADDR */
+	writel(fw_size, wrapper + 0x102c); /* WRAPPER_FW_END_ADDR */
+	writel(0, wrapper + 0x1020);       /* WRAPPER_CPA_START_ADDR */
+	writel(fw_size, wrapper + 0x1024); /* WRAPPER_CPA_END_ADDR */
+	writel(fw_size, wrapper + 0x1030); /* WRAPPER_NONPIX_START_ADDR */
+	writel(fw_size, wrapper + 0x1034); /* WRAPPER_NONPIX_END_ADDR */
+	writel(0, wrapper + 0x2010);       /* WRAPPER_CPU_CGC_DIS */
+	writel(0, wrapper + 0x2000);       /* WRAPPER_CPU_CLOCK_CONFIG */
+	wmb();
+	writel(0, wrapper + 0x3000);       /* WRAPPER_A9SS_SW_RESET -> release ARM9 */
+	wmb();
+	dev_info(dev, "SC8180X EL2 no-TZ ARM9 firmware boot issued (phys=%pa size=%#zx)\n",
+		 &fw_phys, fw_size);
+	return 0;
+}
+
 static int sc_firmware(struct sc8180x_boot *b, const struct firmware *fw, void *metadata,
 		       size_t metadata_len)
 {
 	struct device *dev = b->core.dev;
-	void *mem = memremap(0x8bd80000, 0x500000, MEMREMAP_WC);
+	void *mem;
 	int ret;
+
+	if (is_kernel_in_hyp_mode())
+		return sc_firmware_no_tz(b, fw);
+
+	mem = memremap(0x8bd80000, 0x500000, MEMREMAP_WC);
 	if (!mem)
 		return -ENOMEM;
 	dev_info(dev, "SC8180X PAS init_image(9) BEGIN\n");

@@ -168,6 +168,21 @@ void iris_sc_enc_cleanup_sec_np(struct sc8180x_boot *b)
 		put_device(b->sec_np_dev);
 		b->sec_np_dev = NULL;
 	}
+	if (b->fw_domain && b->fw_dev) {
+		if (b->fw_mapped) {
+			if (b->core.reg_base)
+				writel(BIT(4), b->core.reg_base + 0xe3000);
+			iommu_unmap(b->fw_domain, 0, 0x500000);
+			b->fw_mapped = false;
+		}
+		iommu_detach_device(b->fw_domain, b->fw_dev);
+		iommu_domain_free(b->fw_domain);
+		b->fw_domain = NULL;
+	}
+	if (b->fw_dev) {
+		put_device(b->fw_dev);
+		b->fw_dev = NULL;
+	}
 	b->sec_np_tried = false;
 }
 
@@ -244,15 +259,17 @@ static int sc_enc_alloc_sec_persist(struct sc8180x_boot *b, struct sc8180x_sessi
 	e->sec_persist_size = alloc_sz;
 	e->sec_persist_vm = src_vm;
 
-	ret = qcom_scm_assign_mem(phys, alloc_sz, &e->sec_persist_vm, &dst_cp, 1);
-	if (ret) {
-		dev_err(b->core.dev,
-			"SC8180X ENC sec_np assign_mem(CP_NON_PIXEL) failed ret=%d phys=%pa sz=%u\n",
-			ret, &phys, alloc_sz);
-		sc_enc_free_sec_persist(b, e);
-		return ret;
+	if (!is_kernel_in_hyp_mode()) {
+		ret = qcom_scm_assign_mem(phys, alloc_sz, &e->sec_persist_vm, &dst_cp, 1);
+		if (ret) {
+			dev_err(b->core.dev,
+				"SC8180X ENC sec_np assign_mem(CP_NON_PIXEL) failed ret=%d phys=%pa sz=%u\n",
+				ret, &phys, alloc_sz);
+			sc_enc_free_sec_persist(b, e);
+			return ret;
+		}
+		e->sec_persist_assigned = true;
 	}
-	e->sec_persist_assigned = true;
 
 	ret = iommu_map(b->sec_np_domain, iova, phys, alloc_sz,
 			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
