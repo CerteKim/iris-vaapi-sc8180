@@ -75,6 +75,8 @@ struct vpu_encode_ctx {
 	unsigned int fps;
 	unsigned int gop;
 	unsigned int qp;
+	unsigned int min_qp;
+	unsigned int max_qp;
 
 	int started;
 	int use_dmabuf;
@@ -336,13 +338,45 @@ enc_start_v4l2(struct vpu_encode_ctx *ctx, int use_dmabuf, int use_ubwc)
 			(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, q);
 		}
 	} else {
+		unsigned int br = ctx->bitrate ? ctx->bitrate : 2000000u;
+		int32_t min_qp, max_qp;
+
+		/* Clamp RC QP range: Venus 5.x defaults to 1..51, which lets
+		 * the firmware spike QP > 40 on scene changes/motion and
+		 * produce heavy macroblocking even at high CBR/VBR bitrates. */
+		if (ctx->min_qp >= 1u && ctx->min_qp <= 51u)
+			min_qp = (int32_t)ctx->min_qp;
+		else
+			min_qp = 10;
+
+		if (ctx->max_qp >= 1u && ctx->max_qp <= 51u)
+			max_qp = (int32_t)ctx->max_qp;
+		else if (br >= 12000000u)
+			max_qp = 28;
+		else if (br >= 6000000u)
+			max_qp = 32;
+		else if (br >= 3000000u)
+			max_qp = 36;
+		else
+			max_qp = 40;
+
+		if (max_qp < min_qp)
+			max_qp = min_qp;
+
 		(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
 		(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 			       ctx->rc_mode == VA_RC_CBR ?
 			       V4L2_MPEG_VIDEO_BITRATE_MODE_CBR :
 			       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
 		(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_BITRATE,
-			       (int32_t)(ctx->bitrate ? ctx->bitrate : 2000000));
+			       (int32_t)br);
+		if (ctx->v4l2_codec == V4L2_PIX_FMT_HEVC) {
+			(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, min_qp);
+			(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, max_qp);
+		} else {
+			(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, min_qp);
+			(void)set_ctrl(ctx->v4l2_fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, max_qp);
+		}
 	}
 
 	if (ctx->v4l2_codec == V4L2_PIX_FMT_H264) {
@@ -922,6 +956,10 @@ vpu_encode_render(struct vpu_encode_ctx *ctx, VABufferType type,
 							ctx->bitrate = br;
 					}
 				}
+				if (rc->min_qp >= 1u && rc->min_qp <= 51u)
+					ctx->min_qp = rc->min_qp;
+				if (rc->max_qp >= 1u && rc->max_qp <= 51u)
+					ctx->max_qp = rc->max_qp;
 			} else if (misc->type == VAEncMiscParameterTypeFrameRate &&
 				   size >= sizeof(VAEncMiscParameterBuffer) +
 					   sizeof(VAEncMiscParameterFrameRate)) {
